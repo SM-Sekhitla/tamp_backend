@@ -928,6 +928,8 @@ def handle(action, data, db, request, response, party):
                 f"Trip status changed to {status.replace('_', ' ').title()}.",
                 "TRIP_STATUS",
             )
+        from app.services.return_reservations import reconcile
+        reconcile(db, trip["id"])
         notify(db, load["ownerId"], load["id"], f"Trip {status.lower().replace('_', ' ')}")
         return {"ok": True, "status": status, "progressPct": progress}
     require(party.data["verification"] == "VERIFIED", "Account verification is required", 403)
@@ -937,6 +939,8 @@ def handle(action, data, db, request, response, party):
     selected_matches = [
         item for item in load_matches if item["status"] in ["ACCEPTED", "CONFIRMED"]
     ]
+    from app.services.return_reservations import reserved_slots
+    future_slots = reserved_slots(db, load["id"])
     if action == "confirmMatch":
         require(
             truck["transporterId"] in organisation_users,
@@ -951,7 +955,7 @@ def handle(action, data, db, request, response, party):
         require(load["ownerId"] in organisation_users, "Only the freight owner organisation may accept")
         require(load["status"] in ["POSTED", "MATCHED"], "Load is no longer available", 409)
         require(
-            len(selected_matches) < trucks_required,
+            len(selected_matches) + future_slots < trucks_required,
             "The required number of trucks has already been selected",
             409,
         )
@@ -987,6 +991,12 @@ def handle(action, data, db, request, response, party):
         not in ["COMPLETED", "CLOSED", "CANCELLED"]
     ]
     require(not other_active, "Truck already committed", 409)
+    from app.db.models import ReturnLoadReservation
+    future_commitment = db.scalar(select(ReturnLoadReservation).where(
+        ReturnLoadReservation.truck_id == truck["id"],
+        ReturnLoadReservation.status == "RESERVED",
+    ))
+    require(future_commitment is None, "Truck has an approved return-load reservation; review it before accepting other work", 409)
     offer = accepted_offer(db, data, load, truck, match)
     if action == "confirmMatch":
         require(offer.get("ownerAcceptedAt"), "Owner acceptance required", 409)
@@ -995,7 +1005,7 @@ def handle(action, data, db, request, response, party):
     final = action == "confirmMatch"
     target_match_status = "CONFIRMED" if final else "ACCEPTED"
     require_transition("match", match["status"], target_match_status)
-    selected_after = len(selected_matches) + (0 if final else 1)
+    selected_after = len(selected_matches) + future_slots + (0 if final else 1)
     confirmed_before = sum(item["status"] == "CONFIRMED" for item in load_matches)
     confirmed_after = confirmed_before + (1 if final else 0)
     target_load_status = (
@@ -1051,100 +1061,104 @@ def handle(action, data, db, request, response, party):
         match["status"].title(),
     )
     if final:
-        trip_id = new_id("TP")
-        assigned_driver = (
-            db.get(Party, truck.get("driverId")) if truck.get("driverId") else None
-        )
-        truck_row = needed(db, "trucks", truck["id"])
-        organisation_id = truck_row.organisation_id
-        owner_driver = bool(
-            assigned_driver
-            and assigned_driver.id == truck["transporterId"]
-            and assigned_driver.data["role"] == "TRANSPORTER"
-        )
-        driver_membership = (
-            db.scalar(
-                select(OrganisationMembership).where(
-                    OrganisationMembership.organisation_id == organisation_id,
-                    OrganisationMembership.user_id == assigned_driver.id,
-                    OrganisationMembership.status == "ACTIVE",
-                )
-            )
-            if assigned_driver and organisation_id
-            else None
-        )
-        driver_ready = bool(
-            assigned_driver
-            and assigned_driver.data.get("verification") == "VERIFIED"
-            and (assigned_driver.data.get("role") == "DRIVER" or owner_driver)
-            and (owner_driver or driver_membership is not None)
-        )
-        if driver_ready:
-            from app.services.driver_compliance import require_dispatch_compliance
-
-            try:
-                require_dispatch_compliance(db, assigned_driver, organisation_id)
-            except AppError:
-                driver_ready = False
-
-        dispatch_status = (
-            "ASSIGNED" if driver_ready and owner_driver else
-            "AWAITING_DRIVER" if driver_ready else
-            "NEEDS_DRIVER"
-        )
-        trip = dict(
-            id=trip_id,
-            matchId=match["id"],
-            status="SCHEDULED",
-            dispatchStatus=dispatch_status,
-            assignedDriverId=assigned_driver.id if driver_ready else None,
-            events=[dict(status="SCHEDULED", at=iso(), byUserId=party.id)],
-            livePosition=None,
-            simulatedPosition=None,
-            progressPct=0,
-            currentStopIndex=0,
-            currentStopId=load_stops(load)[0]["id"],
-            stops=json.loads(json.dumps(load_stops(load))),
-            etaAt=None,
-            geofences={
-                "PICKUP": {"inside": False},
-                "DESTINATION": {"inside": False},
-            },
-            geofenceEvents=[],
-            suggestedAction=None,
-        )
-        put(db, "trips", trip, load["ownerId"])
-        if driver_ready:
-            assigned_at = iso()
-            status = "ACCEPTED" if owner_driver else "OFFERED"
-            dispatch = {
-                "id": new_id("DP"),
-                "tripId": trip_id,
-                "loadId": load["id"],
-                "truckId": truck["id"],
-                "carrierId": truck["transporterId"],
-                "driverId": assigned_driver.id,
-                "status": status,
-                "offeredAt": assigned_at,
-                "respondedAt": assigned_at if owner_driver else None,
-                "note": "Automatically assigned from the selected truck",
-                "timeline": [{"status": status, "at": assigned_at, "byUserId": party.id}],
-            }
-            put(db, "dispatches", dispatch, truck["transporterId"])
-            notify(
-                db,
-                assigned_driver.id,
-                load["id"],
-                "Job ready" if owner_driver else "New delivery assignment",
-            )
-        from app.services.messaging import ensure_conversation, system_message
-
-        conversation = ensure_conversation(db, trip_id, load, truck)
-        system_message(
-            db,
-            conversation,
-            "Engagement confirmed. Trip scheduled.",
-            "MATCH_CONFIRMED",
-        )
-        return {"ok": True, "tripId": trip_id}
+        return create_confirmed_trip(db, party, load, truck, match)
     return {"ok": True}
+
+
+def create_confirmed_trip(db, party, load, truck, match):
+    trip_id = new_id("TP")
+    assigned_driver = (
+        db.get(Party, truck.get("driverId")) if truck.get("driverId") else None
+    )
+    truck_row = needed(db, "trucks", truck["id"])
+    organisation_id = truck_row.organisation_id
+    owner_driver = bool(
+        assigned_driver
+        and assigned_driver.id == truck["transporterId"]
+        and assigned_driver.data["role"] == "TRANSPORTER"
+    )
+    driver_membership = (
+        db.scalar(
+            select(OrganisationMembership).where(
+                OrganisationMembership.organisation_id == organisation_id,
+                OrganisationMembership.user_id == assigned_driver.id,
+                OrganisationMembership.status == "ACTIVE",
+            )
+        )
+        if assigned_driver and organisation_id
+        else None
+    )
+    driver_ready = bool(
+        assigned_driver
+        and assigned_driver.data.get("verification") == "VERIFIED"
+        and (assigned_driver.data.get("role") == "DRIVER" or owner_driver)
+        and (owner_driver or driver_membership is not None)
+    )
+    if driver_ready:
+        from app.services.driver_compliance import require_dispatch_compliance
+
+        try:
+            require_dispatch_compliance(db, assigned_driver, organisation_id)
+        except AppError:
+            driver_ready = False
+
+    dispatch_status = (
+        "ASSIGNED" if driver_ready and owner_driver else
+        "AWAITING_DRIVER" if driver_ready else
+        "NEEDS_DRIVER"
+    )
+    trip = dict(
+        id=trip_id,
+        matchId=match["id"],
+        status="SCHEDULED",
+        dispatchStatus=dispatch_status,
+        assignedDriverId=assigned_driver.id if driver_ready else None,
+        events=[dict(status="SCHEDULED", at=iso(), byUserId=party.id)],
+        livePosition=None,
+        simulatedPosition=None,
+        progressPct=0,
+        currentStopIndex=0,
+        currentStopId=load_stops(load)[0]["id"],
+        stops=json.loads(json.dumps(load_stops(load))),
+        etaAt=None,
+        geofences={
+            "PICKUP": {"inside": False},
+            "DESTINATION": {"inside": False},
+        },
+        geofenceEvents=[],
+        suggestedAction=None,
+    )
+    put(db, "trips", trip, load["ownerId"])
+    if driver_ready:
+        assigned_at = iso()
+        status = "ACCEPTED" if owner_driver else "OFFERED"
+        dispatch = {
+            "id": new_id("DP"),
+            "tripId": trip_id,
+            "loadId": load["id"],
+            "truckId": truck["id"],
+            "carrierId": truck["transporterId"],
+            "driverId": assigned_driver.id,
+            "status": status,
+            "offeredAt": assigned_at,
+            "respondedAt": assigned_at if owner_driver else None,
+            "note": "Automatically assigned from the selected truck",
+            "timeline": [{"status": status, "at": assigned_at, "byUserId": party.id}],
+        }
+        put(db, "dispatches", dispatch, truck["transporterId"])
+        notify(
+            db,
+            assigned_driver.id,
+            load["id"],
+            "Job ready" if owner_driver else "New delivery assignment",
+        )
+    from app.services.messaging import ensure_conversation, system_message
+
+    conversation = ensure_conversation(db, trip_id, load, truck)
+    system_message(
+        db,
+        conversation,
+        "Engagement confirmed. Trip scheduled.",
+        "MATCH_CONFIRMED",
+    )
+    return {"ok": True, "tripId": trip_id}

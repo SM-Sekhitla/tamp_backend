@@ -137,3 +137,18 @@ The suite covers registration, sessions, resets, CSRF, permissions, private uplo
 For a single API instance, set Render's Docker Command to `sh /app/scripts/start_render.sh` after deploying an image containing this script. It runs migrations against `DATABASE_URL` before starting the API and uses Render's `PORT` value (default 5000). Do not wrap the command in quotes.
 
 For multiple API instances, run `python -m alembic upgrade head` once in a pre-deploy job and use the normal API command for each instance.
+
+
+### Linked return-load reservations
+
+The return-load feature now supports transporter requests, freight-owner approval,
+future capacity holds, cancellation reasons, and independent trip/dispatch creation
+when the previous trip completes. Current trips remain unchanged until activation.
+Apply migration `u12ef3456a7b` with `.venv/bin/alembic upgrade head` before restarting
+the API. The existing one-minute engagement worker rechecks future reservations;
+delays, changed terms or compliance failures move them to Needs review.
+
+Use a dedicated test database to run
+`TEST_DATABASE_URL=... .venv/bin/pytest -q tests/test_return_reservations.py`.
+No production database is required for these tests. The complete algorithm and
+UI workflow are documented in the frontend's `docs/TAMP-RETURN-LOAD-MATCHING.md`.

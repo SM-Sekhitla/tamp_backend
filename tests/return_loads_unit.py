@@ -92,6 +92,7 @@ class OrganisationRecommendationsTests(unittest.TestCase):
             [Row(data={"truckId":"T1","loadId":"OTHER","status":"RESERVED"})] if reserved else [],
             [Row(id="L1",data=active),Row(id="L2",data=candidate)],
             [Row(id="C1",data=self.party),Row(id="O1",data=self.party)],
+            [],  # No future reservations in these recommendation fixtures.
         ]
         with patch('app.services.return_loads.now',return_value=self.current):
             response=list_recommendations(db,Row(id="C1"))

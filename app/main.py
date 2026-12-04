@@ -63,6 +63,7 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(3600)
 
     async def engagement_expiry_worker():
+        from app.services.return_reservations import reconcile
         while True:
             try:
                 async with AsyncSessionLocal.begin() as db:
@@ -72,6 +73,7 @@ async def lifespan(app: FastAPI):
                             fromlist=["expire_stale_engagements"],
                         ).expire_stale_engagements(sync_db)
                     )
+                    await db.run_sync(reconcile)
             except Exception:
                 logging.getLogger("tamp.engagements").exception(
                     "Engagement expiry worker failed"

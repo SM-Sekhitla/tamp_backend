@@ -281,3 +281,21 @@ Index(
 Index(
     "one_rating_per_party_trip", MODELS["ratings"].owner_id, MODELS["ratings"].trip_id, unique=True
 )
+
+
+class ReturnLoadReservation(Base):
+    __tablename__ = "return_load_reservations"
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    truck_id: Mapped[str] = mapped_column(ForeignKey("trucks.id"), index=True)
+    load_id: Mapped[str] = mapped_column(ForeignKey("loads.id"), index=True)
+    parent_trip_id: Mapped[str] = mapped_column(ForeignKey("trips.id"), index=True)
+    supplier_id: Mapped[str] = mapped_column(ForeignKey("organisations.id"), index=True)
+    organisation_id: Mapped[str] = mapped_column(ForeignKey("organisations.id"), index=True)
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    data: Mapped[dict] = mapped_column(Json)
+
+
+Index("one_pending_return_per_truck", ReturnLoadReservation.truck_id, unique=True,
+      postgresql_where=text("status IN ('REQUESTED', 'RESERVED')"),
+      sqlite_where=text("status IN ('REQUESTED', 'RESERVED')"))

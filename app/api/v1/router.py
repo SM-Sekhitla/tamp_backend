@@ -1,3 +1,4 @@
+from typing import Literal
 import asyncio
 import inspect
 import json
@@ -837,5 +838,54 @@ async def update_return_preferences(truck_id: str, payload: ReturnLoadPreference
         audit(sync_db, party, "RETURN_LOAD_PREFERENCES_UPDATED", "TRUCK", truck_id, "Return-load preferences updated")
         return {"ok": True}
     result = await db.run_sync(update)
+    await db.commit()
+    return result
+
+class ReturnReservationInput(BaseModel):
+    model_config = {"extra": "forbid"}
+    truckId: str = Field(min_length=1, max_length=80)
+    loadId: str = Field(min_length=1, max_length=80)
+    parentTripId: str = Field(min_length=1, max_length=80)
+    reviewHash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    agreed: bool
+
+
+class ReturnReservationResponse(BaseModel):
+    model_config = {"extra": "forbid"}
+    action: Literal["approve", "cancel"]
+    termsHash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    agreed: bool = False
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+def return_reservation_actor(db, request, *, write=False):
+    from app.services.rbac import require_permission
+    party = current_party(db, request)
+    require(party.data.get("role") != "DRIVER", "Return-load reservations are managed by the freight owner and transporter teams", 403)
+    require_permission(db, party, "matches.manage" if write else "matches.read")
+    require(db.info.get("active_organisation_id"), "Choose an organisation first", 403)
+    if write:
+        require(party.data.get("verification") == "VERIFIED", "Account verification is required", 403)
+    return party
+
+
+@router.get("/api/v1/return-loads/reservations", tags=["matching"])
+async def list_return_reservations(request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.return_reservations import listing
+    return await db.run_sync(lambda sync: listing(sync, return_reservation_actor(sync, request)))
+
+
+@router.post("/api/v1/return-loads/reservations", tags=["matching"])
+async def request_return_reservation(payload: ReturnReservationInput, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.return_reservations import propose
+    result = await db.run_sync(lambda sync: propose(sync, return_reservation_actor(sync, request, write=True), payload, request))
+    await db.commit()
+    return result
+
+
+@router.post("/api/v1/return-loads/reservations/{reservation_id}/respond", tags=["matching"])
+async def respond_return_reservation(reservation_id: str, payload: ReturnReservationResponse, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.return_reservations import respond
+    result = await db.run_sync(lambda sync: respond(sync, return_reservation_actor(sync, request, write=True), reservation_id, payload, request))
     await db.commit()
     return result
