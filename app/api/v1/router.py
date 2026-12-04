@@ -791,3 +791,51 @@ async def download(
             else "inline"
         ),
     )
+
+class ReturnLoadPreferences(BaseModel):
+    model_config = {"extra": "forbid"}
+    enabled: bool = True
+    radiusKm: float = Field(default=100, ge=1, le=1000)
+    turnaroundMinutes: int = Field(default=60, ge=0, le=1440)
+    preferredDestination: dict | None = None
+
+
+@router.get("/api/v1/return-loads", tags=["matching"])
+async def return_load_recommendations(request: Request, db: AsyncSession = Depends(get_session)):
+    def read(sync_db):
+        from app.services.rbac import require_permission
+        from app.services.return_loads import list_recommendations
+        party = current_party(sync_db, request)
+        require_permission(sync_db, party, "trucks.read")
+        require_permission(sync_db, party, "matches.read")
+        return list_recommendations(sync_db, party)
+    return await db.run_sync(read)
+
+
+@router.put("/api/v1/return-loads/{truck_id}/preferences", tags=["matching"])
+async def update_return_preferences(truck_id: str, payload: ReturnLoadPreferences, request: Request, db: AsyncSession = Depends(get_session)):
+    def update(sync_db):
+        from app.services.rbac import require_permission
+        from app.db.models import PlatformSetting
+        from app.core.security import now
+        from app.services.domain import audit
+        party = current_party(sync_db, request)
+        require_permission(sync_db, party, "trucks.manage")
+        truck = needed(sync_db, "trucks", truck_id, True)
+        require(truck.organisation_id == sync_db.info.get("active_organisation_id"), "Truck belongs to another organisation", 403)
+        value = payload.model_dump()
+        place = value.get("preferredDestination")
+        if place:
+            require(isinstance(place.get("lat"), (float, int)) and -90 <= place["lat"] <= 90 and isinstance(place.get("lng"), (float, int)) and -180 <= place["lng"] <= 180 and isinstance(place.get("label"), str) and 0 < len(place["label"]) <= 500, "Select a valid preferred destination", 400)
+            value["preferredDestination"] = {key: place[key] for key in ("lat", "lng", "label", "province") if key in place}
+        key = f"return-load:{truck_id}"
+        record = sync_db.get(PlatformSetting, key)
+        if record:
+            record.value, record.updated_at, record.updated_by = value, now(), party.id
+        else:
+            sync_db.add(PlatformSetting(key=key, value=value, updated_at=now(), updated_by=party.id))
+        audit(sync_db, party, "RETURN_LOAD_PREFERENCES_UPDATED", "TRUCK", truck_id, "Return-load preferences updated")
+        return {"ok": True}
+    result = await db.run_sync(update)
+    await db.commit()
+    return result

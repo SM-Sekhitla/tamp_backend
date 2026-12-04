@@ -1,0 +1,112 @@
+"""Pure algorithm regression tests; no database or external APIs required.
+Run: .venv/bin/python -m unittest tests.return_loads_unit -v
+"""
+import unittest
+from copy import deepcopy
+from datetime import datetime, timezone
+from app.services.return_loads import project, recommend, DEFAULTS
+from app.services.matching import DEFAULT_MATCHING_CONFIG
+
+POINT = {"lat": -25.75, "lng": 28.23, "label": "Pretoria", "province": "GP"}
+
+class ReturnLoadTests(unittest.TestCase):
+    def setUp(self):
+        self.current = datetime(2026, 12, 4, 8, tzinfo=timezone.utc)
+        self.truck = dict(id="T1", registration="TEST GP", status="ON_TRIP", bodyType="TAUTLINER", payloadCapacityKg=30000,
+            currentLocation=POINT, availableFrom="2026-12-04T06:00:00Z", availableTo="2026-12-06T18:00:00Z",
+            licenceNumber="LIC1", licenceExpiry="2027-12-31", documents=["a", "b", "c"], vehicleVerification="VERIFIED", preferredLanes=[])
+        self.trip = dict(id="TP1", etaAt=None)
+        self.load = dict(id="L2", origin=POINT, destination=POINT, weightKg=25000, cargoType="GENERAL_PALLETISED",
+            pickupWindow={"from": "2026-12-04T14:00:00Z", "to": "2026-12-04T20:00:00Z"}, deliveryBy="2026-12-05T18:00:00Z")
+        self.active_load = dict(destination=POINT, deliveryBy="2026-12-04T12:00:00Z")
+        self.party = {"verification": "VERIFIED", "ratingAvg": 5}
+        self.config = deepcopy(DEFAULT_MATCHING_CONFIG)
+        self.config["minimumScore"] = 0
+    def result(self):
+        projection = project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)
+        return recommend(self.load, self.truck, self.trip, projection, DEFAULTS, self.party, self.party, self.config)
+    def test_projection_adds_turnaround_at_final_destination(self):
+        p=project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)
+        self.assertEqual(p["readyAt"], "2026-12-04T13:00:00+00:00")
+        self.assertEqual(p["location"], POINT)
+    def test_pickup_eta_cannot_bring_final_availability_forward(self):
+        self.trip["etaAt"]="2026-12-04T09:00:00Z"
+        self.assertEqual(project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)["readyAt"], "2026-12-04T13:00:00+00:00")
+    def test_delayed_eta_moves_availability_later(self):
+        self.trip["etaAt"]="2026-12-04T18:00:00Z"
+        self.assertEqual(project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)["readyAt"], "2026-12-04T19:00:00+00:00")
+    def test_missing_or_overdue_completion_is_not_promised(self):
+        for delivery in (None, "2026-12-03T12:00:00Z"):
+            self.active_load["deliveryBy"]=delivery
+            self.assertIsNone(project(self.trip,self.active_load,self.truck,DEFAULTS,self.current))
+    def test_recommendation_preserves_real_truck(self):
+        before=deepcopy(self.truck)
+        result=self.result()
+        self.assertIsNotNone(result)
+        self.assertEqual(result["emptyKm"],0)
+        self.assertTrue(result["planningEstimate"])
+        self.assertEqual(self.truck,before)
+    def test_late_pickup_is_rejected(self):
+        self.load["pickupWindow"]["to"]="2026-12-04T12:30:00Z"
+        self.assertIsNone(self.result())
+    def test_radius_is_enforced(self):
+        self.load["origin"]={**POINT,"lat":-33.9,"lng":18.4}
+        self.assertIsNone(self.result())
+    def test_capacity_body_and_verification_are_enforced(self):
+        for key,value in (("payloadCapacityKg",1000),("bodyType","TANKER"),("vehicleVerification","PENDING"),("licenceNumber","")):
+            original=self.truck[key];self.truck[key]=value
+            self.assertIsNone(self.result(),key)
+            self.truck[key]=original
+    def test_platform_minimum_score_is_enforced(self):
+        self.config["minimumScore"]=100
+        self.assertIsNone(self.result())
+    def test_volume_and_end_of_availability_are_enforced(self):
+        self.load["volumeM3"]=60
+        self.truck["volumeCapacityM3"]=20
+        self.assertIsNone(self.result())
+        del self.load["volumeM3"]
+        self.truck["availableTo"]="2026-12-04T21:00:00Z"
+        self.assertIsNone(self.result())
+    def test_always_available_can_extend_past_old_window(self):
+        self.truck.update(alwaysAvailable=True, availableTo="2026-12-03T18:00:00Z")
+        self.assertIsNotNone(self.result())
+
+
+class OrganisationRecommendationsTests(unittest.TestCase):
+    """Exercise the record joins and organisation-scoped query orchestration."""
+    setUp = ReturnLoadTests.setUp
+
+    def listing(self, *, reserved=False, disabled=False):
+        from types import SimpleNamespace as Row
+        from unittest.mock import MagicMock, patch
+        from app.services.return_loads import list_recommendations
+        truck={**self.truck,"transporterId":"C1"}
+        match={"id":"M1","truckPostingId":"T1","loadId":"L1","status":"CONFIRMED"}
+        trip={**self.trip,"matchId":"M1","status":"IN_TRANSIT"}
+        active={**self.active_load,"id":"L1","ownerId":"O1","status":"CONFIRMED"}
+        candidate={**self.load,"ownerId":"O1","status":"POSTED"}
+        db=MagicMock(); db.info={"active_organisation_id":"ORG1"}; db.get.return_value=None
+        db.scalars.side_effect=[
+            [Row(data=truck)], [Row(id="M1",data=match)], [Row(match_id="M1",data=trip)],
+            [Row(key="return-load:T1",value={**DEFAULTS,"enabled":not disabled})],
+            [Row(data={"truckId":"T1","loadId":"OTHER","status":"RESERVED"})] if reserved else [],
+            [Row(id="L1",data=active),Row(id="L2",data=candidate)],
+            [Row(id="C1",data=self.party),Row(id="O1",data=self.party)],
+        ]
+        with patch('app.services.return_loads.now',return_value=self.current):
+            response=list_recommendations(db,Row(id="C1"))
+        first_query=db.scalars.call_args_list[0].args[0]
+        self.assertIn("organisation_id",str(first_query))
+        self.assertIn("ORG1",first_query.compile().params.values())
+        return response
+    def test_join_projects_truck_via_match(self):
+        response=self.listing()
+        self.assertEqual(response["total"],1)
+        self.assertEqual(response["items"][0]["truckId"],"T1")
+        self.assertEqual(response["items"][0]["tripId"],"TP1")
+    def test_other_reservation_prevents_planning(self):
+        self.assertEqual(self.listing(reserved=True)["items"],[])
+    def test_disabled_truck_is_not_recommended(self):
+        self.assertEqual(self.listing(disabled=True)["items"],[])
+
+if __name__ == "__main__": unittest.main()
