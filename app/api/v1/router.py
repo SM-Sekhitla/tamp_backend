@@ -951,3 +951,113 @@ async def shared_agreements_respond(agreement_id: str,payload: SharedResponseInp
     result=await db.run_sync(lambda sync: respond(sync,return_reservation_actor(sync,request,write=True),agreement_id,payload))
     await db.commit()
     return result
+
+
+class SharedActivationInput(BaseModel):
+    model_config={'extra':'forbid'}
+    termsHash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    routeTokens: list[str] = Field(min_length=4,max_length=4)
+
+class SharedDriverInput(BaseModel):
+    model_config={'extra':'forbid'}
+    driverId: str = Field(min_length=1,max_length=80)
+
+class SharedJourneyAction(BaseModel):
+    model_config={'extra':'forbid'}
+    action: Literal['ACCEPT','DECLINE','START','COMPLETE_STOP','POSITION']
+    revision: int = Field(ge=0)
+    reason: str | None = Field(default=None,max_length=1000)
+    recipientName: str | None = Field(default=None,max_length=160)
+    lat: float | None = Field(default=None,ge=-90,le=90,allow_inf_nan=False)
+    lng: float | None = Field(default=None,ge=-180,le=180,allow_inf_nan=False)
+    accuracyM: float | None = Field(default=None,ge=0,le=100,allow_inf_nan=False)
+
+
+def shared_journey_actor(db,request,*,manage=False,driver=False):
+    from app.services.rbac import require_permission
+    party=current_party(db,request)
+    require(db.info.get('active_organisation_id'),'Choose an organisation first',403)
+    permission='dispatch.manage' if manage else 'dispatch.respond' if driver or party.data['role']=='DRIVER' else 'matches.read'
+    require_permission(db,party,permission)
+    if manage or driver: require(party.data.get('verification')=='VERIFIED','Account verification is required',403)
+    return party
+
+@router.get('/api/v1/shared-journeys',tags=['dispatch'])
+async def shared_journeys_list(request: Request,db: AsyncSession=Depends(get_session)):
+    from app.services.shared_journeys import listing
+    return await db.run_sync(lambda sync:listing(sync,shared_journey_actor(sync,request)))
+
+@router.post('/api/v1/shared-loads/agreements/{agreement_id}/activate',tags=['dispatch'])
+async def shared_journey_activate(agreement_id:str,payload:SharedActivationInput,request:Request,db:AsyncSession=Depends(get_session)):
+    from app.services.shared_journeys import activate
+    result=await db.run_sync(lambda sync:activate(sync,shared_journey_actor(sync,request,manage=True),agreement_id,payload))
+    await db.commit();return result
+
+@router.post('/api/v1/shared-journeys/{journey_id}/assign',tags=['dispatch'])
+async def shared_journey_assign(journey_id:str,payload:SharedDriverInput,request:Request,db:AsyncSession=Depends(get_session)):
+    from app.services.shared_journeys import assign
+    result=await db.run_sync(lambda sync:assign(sync,shared_journey_actor(sync,request,manage=True),journey_id,payload))
+    await db.commit();return result
+
+@router.post('/api/v1/shared-journeys/{journey_id}/action',tags=['dispatch'])
+async def shared_journey_action(journey_id:str,payload:SharedJourneyAction,request:Request,db:AsyncSession=Depends(get_session)):
+    from app.services.shared_journeys import act
+    result=await db.run_sync(lambda sync:act(sync,shared_journey_actor(sync,request,driver=True),journey_id,payload))
+    await db.commit();return result
+
+
+class SharedFinanceAction(BaseModel):
+    model_config = {'extra': 'forbid'}
+    action: Literal['RECORD_PAYMENT', 'RELEASE_PAYOUT', 'VOID', 'HOLD', 'RELEASE_HOLD']
+    reference: str = Field(min_length=3, max_length=120)
+    note: str | None = Field(default=None, max_length=2000)
+    requestId: str = Field(pattern=r'^[a-zA-Z0-9-]{16,80}$')
+
+
+def shared_finance_actor(db, request, *, write=False):
+    from app.services.rbac import require_permission
+    from app.api.deps import is_admin
+    party = current_party(db, request)
+    require_permission(db, party, 'finance.manage' if write else 'finance.read')
+    require(party.data['role'] != 'DRIVER', 'Finance access is not available for this role', 403)
+    if write:
+        require(is_admin(party) and party.data.get('verification') == 'VERIFIED', 'Verified platform finance administrator required', 403)
+    return party
+
+
+@router.get('/api/v1/shared-finance', tags=['finance'])
+async def shared_invoices_list(request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.shared_finance import listing
+    return await db.run_sync(lambda sync: listing(sync, shared_finance_actor(sync, request)))
+
+
+@router.post('/api/v1/shared-finance/reconcile', tags=['finance'])
+async def shared_invoices_reconcile(request: Request, db: AsyncSession = Depends(get_session)):
+    from sqlalchemy import select
+    from app.db.models import SharedJourney, SharedInvoice
+    from app.services.domain import lock_domain, audit
+    from app.services.shared_finance import issue
+    def reconcile(sync):
+        party = shared_finance_actor(sync, request, write=True)
+        lock_domain(sync)
+        created = 0
+        for journey in sync.scalars(select(SharedJourney)):
+            for allocation in journey.data['allocations']:
+                if allocation['status'] != 'DELIVERED':
+                    continue
+                existing = sync.scalar(select(SharedInvoice.id).where(SharedInvoice.journey_id == journey.id, SharedInvoice.load_id == allocation['loadId']))
+                if not existing:
+                    issue(sync, journey, allocation['loadId']); created += 1
+        audit(sync, party, 'SHARED_INVOICES_RECONCILED', 'SYSTEM', 'shared-finance', f'{created} delivered shipment invoices created')
+        return {'created': created}
+    result = await db.run_sync(reconcile)
+    await db.commit()
+    return result
+
+
+@router.post('/api/v1/shared-finance/{invoice_id}/action', tags=['finance'])
+async def shared_invoice_action(invoice_id: str, payload: SharedFinanceAction, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.shared_finance import action
+    result = await db.run_sync(lambda sync: action(sync, shared_finance_actor(sync, request, write=True), invoice_id, payload))
+    await db.commit()
+    return result

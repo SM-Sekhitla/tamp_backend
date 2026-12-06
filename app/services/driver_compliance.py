@@ -258,8 +258,14 @@ def delete_document(db, party, organisation_id, driver_id, document_id):
     return {"ok": True}
 
 
-def require_dispatch_compliance(db, driver, organisation_id):
+def require_dispatch_compliance(db, driver, organisation_id, *, exclude_shared_journey_id=None):
     """Block dispatch when a managed driver's required evidence is not valid."""
+    from app.db.models import SharedJourney
+    shared = select(SharedJourney.id).where(SharedJourney.driver_id == driver.id, SharedJourney.status.in_(["OFFERED", "READY", "IN_PROGRESS"]))
+    if exclude_shared_journey_id:
+        shared = shared.where(SharedJourney.id != exclude_shared_journey_id)
+    require(not db.scalar(shared), "Driver has an active shared journey", 409)
+
 
     records = [
         row.data

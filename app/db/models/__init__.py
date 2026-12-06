@@ -313,3 +313,25 @@ class SharedLoadAgreement(Base):
     status: Mapped[str] = mapped_column(String(30), index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     data: Mapped[dict] = mapped_column(Json)
+
+
+class SharedJourney(Base):
+    __tablename__ = 'shared_journeys'
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    agreement_id: Mapped[str] = mapped_column(ForeignKey('shared_load_agreements.id'), unique=True)
+    supplier_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
+    driver_id: Mapped[str | None] = mapped_column(ForeignKey('users.id'), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    data: Mapped[dict] = mapped_column(Json)
+
+
+class SharedInvoice(Base):
+    __tablename__ = 'shared_invoices'
+    __table_args__ = (UniqueConstraint('journey_id', 'load_id', name='one_shared_invoice_per_shipment'),)
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    journey_id: Mapped[str] = mapped_column(ForeignKey('shared_journeys.id'), index=True)
+    load_id: Mapped[str] = mapped_column(ForeignKey('loads.id'), index=True)
+    customer_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
+    supplier_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    data: Mapped[dict] = mapped_column(Json)

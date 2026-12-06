@@ -65,6 +65,9 @@ def publication_issue(db, data, org, *, through=None, require_driver=False):
     driver = next((entry for entry in drivers(db, org) if entry.id == data.get("driverId")), None)
     if not driver or driver.data.get("verification") != "VERIFIED" or driver.data.get("suspended"):
         return "Assign a verified driver from your organisation."
+    from app.db.models import SharedJourney
+    if db.scalar(select(SharedJourney.id).where(SharedJourney.driver_id == driver.id, SharedJourney.status.in_(["OFFERED", "READY", "IN_PROGRESS"]))):
+        return "Driver has an active shared freight journey."
     sync_registration_documents(db, driver, org)
     documents = MODELS["driverDocuments"]
     approved = {
