@@ -299,3 +299,17 @@ class ReturnLoadReservation(Base):
 Index("one_pending_return_per_truck", ReturnLoadReservation.truck_id, unique=True,
       postgresql_where=text("status IN ('REQUESTED', 'RESERVED')"),
       sqlite_where=text("status IN ('REQUESTED', 'RESERVED')"))
+
+
+class SharedLoadAgreement(Base):
+    __tablename__ = 'shared_load_agreements'
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    truck_id: Mapped[str] = mapped_column(ForeignKey('trucks.id'), index=True)
+    first_load_id: Mapped[str] = mapped_column(ForeignKey('loads.id'), index=True)
+    second_load_id: Mapped[str] = mapped_column(ForeignKey('loads.id'), index=True)
+    supplier_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
+    first_owner_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
+    second_owner_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    data: Mapped[dict] = mapped_column(Json)

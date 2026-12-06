@@ -127,6 +127,8 @@ class LoadRecurrence(Input):
 
 
 class LoadInput(Input):
+    transportMode: Literal["DEDICATED", "SHARED"] = "DEDICATED"
+    sharingRestrictions: str = Field(default="", max_length=2000)
     ownerId: str
     customerId: str | None = Field(default=None, max_length=80)
     templateId: str | None = Field(default=None, max_length=80)
@@ -148,6 +150,8 @@ class LoadInput(Input):
 
     @model_validator(mode="after")
     def dates(self):
+        if self.transportMode == "SHARED" and (self.cargoType != "GENERAL_PALLETISED" or self.trucksRequired != 1 or self.volumeM3 is None or self.volumeM3 <= 0):
+            raise ValueError("Shared transport requires general palletised cargo, one truck and a positive cargo volume")
         if self.pricingMode == "CUSTOM" and (
             self.offeredRate is None or self.offeredRate.amount <= 0
         ):
@@ -218,6 +222,7 @@ class DocumentReview(Input):
 
 
 class Truck(Input):
+    allowLoadSharing: bool = False
     id: str = Field(min_length=1, max_length=80)
     transporterId: str
     driverId: str | None = None
@@ -251,6 +256,8 @@ class Truck(Input):
 
     @model_validator(mode="after")
     def dates(self):
+        if self.allowLoadSharing and (self.volumeCapacityM3 is None or self.volumeCapacityM3 <= 0):
+            raise ValueError("Enter cargo volume capacity before allowing shared loads")
         if (
             self.availableFrom.tzinfo is None
             or self.availableTo.tzinfo is None

@@ -895,3 +895,59 @@ async def respond_return_reservation(reservation_id: str, payload: ReturnReserva
     result = await db.run_sync(lambda sync: respond(sync, return_reservation_actor(sync, request, write=True), reservation_id, payload, request))
     await db.commit()
     return result
+
+
+@router.get('/api/v1/shared-loads', tags=['matching'])
+async def shared_load_recommendations(request: Request, max_extra_km: float = 30, max_extra_minutes: int = 60, db: AsyncSession = Depends(get_session)):
+    from app.core.errors import require
+    require(0 <= max_extra_km <= 150 and 0 <= max_extra_minutes <= 240, 'Choose detour limits within 150 km and 240 minutes', 422)
+    def read(sync_db):
+        from app.services.rbac import require_permission
+        from app.services.shared_loads import list_recommendations
+        party = current_party(sync_db, request)
+        require_permission(sync_db, party, 'trucks.read')
+        require_permission(sync_db, party, 'matches.read')
+        return list_recommendations(sync_db, party, max_extra_km, max_extra_minutes)
+    return await db.run_sync(read)
+
+
+class SharedProposalInput(BaseModel):
+    model_config = {'extra':'forbid'}
+    recommendationId: str = Field(min_length=1,max_length=250)
+    reviewHash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    maxExtraKm: float = Field(default=30,ge=0,le=150,allow_inf_nan=False)
+    maxExtraMinutes: int = Field(default=60,ge=0,le=240)
+    rates: dict[str,float] = Field(min_length=2,max_length=2)
+    agreed: bool
+
+
+class SharedResponseInput(BaseModel):
+    model_config = {'extra':'forbid'}
+    action: Literal['approve','reject','cancel']
+    termsHash: str = Field(pattern=r'^[a-f0-9]{64}$')
+    agreed: bool = False
+    reason: str | None = Field(default=None,max_length=1000)
+
+
+@router.get('/api/v1/shared-loads/agreements', tags=['matching'])
+async def shared_agreements_list(request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.shared_agreements import listing
+    return await db.run_sync(lambda sync: listing(sync,return_reservation_actor(sync,request)))
+
+
+@router.post('/api/v1/shared-loads/agreements', tags=['matching'])
+async def shared_agreements_propose(payload: SharedProposalInput, request: Request, db: AsyncSession = Depends(get_session)):
+    from math import isfinite
+    from app.services.shared_agreements import propose
+    require(payload.agreed and all(isfinite(value) and 0<value<=100000000 and round(value,2)==value for value in payload.rates.values()),'Confirm the plan and enter positive shipment prices',422)
+    result=await db.run_sync(lambda sync: propose(sync,return_reservation_actor(sync,request,write=True),payload))
+    await db.commit()
+    return result
+
+
+@router.post('/api/v1/shared-loads/agreements/{agreement_id}/respond', tags=['matching'])
+async def shared_agreements_respond(agreement_id: str,payload: SharedResponseInput,request: Request,db: AsyncSession=Depends(get_session)):
+    from app.services.shared_agreements import respond
+    result=await db.run_sync(lambda sync: respond(sync,return_reservation_actor(sync,request,write=True),agreement_id,payload))
+    await db.commit()
+    return result
