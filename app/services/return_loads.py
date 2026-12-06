@@ -43,10 +43,12 @@ def project(trip, load, truck, preference, current):
     }
 
 
-def recommend(load, truck, trip, projection, preference, operator, owner, config):
+def recommend(load, truck, trip, projection, preference, operator, owner, config, road=None):
     km = distance(projection["location"], load["origin"])
     # Deterministic planning estimate, explicitly returned to callers as approximate.
     travel_minutes = km / 50 * 60
+    if road:
+        km, travel_minutes = road["distanceKm"], road["durationMin"]
     arrival = dt(projection["readyAt"]) + timedelta(minutes=travel_minutes)
     if km > preference["radiusKm"] or arrival > dt(load["pickupWindow"]["to"]):
         return None
@@ -89,6 +91,11 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
             "parentTripId": trip["id"],
             "projection": projection,
             "preferences": preference,
+            "road": {
+                "distanceKm": km,
+                "durationMin": travel_minutes,
+                "provider": road["provider"] if road else "estimated",
+            },
         }
     )
     return {
@@ -108,7 +115,13 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
         "emptyKm": km,
         "travelMinutes": round(travel_minutes),
         "estimatedPickupArrival": arrival.isoformat(),
-        "planningEstimate": True,
+        "planningEstimate": not road or road["provider"] == "estimated",
+        "routeProvider": road["provider"] if road else "estimated",
+        "routeCheckedAt": road.get("checkedAt") if road else None,
+        "trafficAware": False,
+        "pickupBufferMinutes": int(
+            (dt(load["pickupWindow"]["to"]) - arrival).total_seconds() // 60
+        ),
     }
 
 
@@ -233,7 +246,19 @@ def list_recommendations(db, party):
                 continue
             owner = parties.get(load["ownerId"], {})
             operator = parties.get(truck["transporterId"], {})
-            candidate = recommend(load, truck, trip, projection, pref, operator, owner, config)
+            from app.services.return_routing import cached_route
+
+            candidate = recommend(
+                load,
+                truck,
+                trip,
+                projection,
+                pref,
+                operator,
+                owner,
+                config,
+                cached_route(db, projection["location"], load["origin"]),
+            )
             if candidate:
                 # Publish only the details required to review the recommendation.
                 results.append(candidate)

@@ -149,7 +149,10 @@ def warn_delay(db, row, parent):
     source = needed(db, "loads", source_match["loadId"]).data
     finish = max(dt(source["deliveryBy"]), dt(parent.get("etaAt") or source["deliveryBy"]))
     ready = max(finish + timedelta(minutes=row.data["preferences"]["turnaroundMinutes"]), now())
-    arrival = ready + timedelta(minutes=row.data["planning"]["travelMinutes"])
+    from app.services.return_routing import cached_route
+
+    road = cached_route(db, source["destination"], row.data["planning"]["origin"])
+    arrival = ready + timedelta(minutes=road["durationMin"])
     closes = dt(row.data["planning"]["pickupWindow"]["to"])
     remaining = int((closes - arrival).total_seconds() // 60)
     incident = parent.get("operationalStatus") in {"DELAYED", "ACTION_REQUIRED"}
@@ -206,11 +209,19 @@ def payload(row):
     }
 
 
+def live_route(db, row):
+    from app.services.return_routing import cached_route
+
+    return cached_route(
+        db, row.data["planning"]["projection"]["location"], row.data["planning"]["origin"]
+    )
+
+
 def listing(db, party):
     org = db.info.get("active_organisation_id")
     require(org, "Choose an organisation first", 403)
     return [
-        {**payload(r), "incoming": org == r.organisation_id}
+        {**payload(r), "incoming": org == r.organisation_id, "liveRoute": live_route(db, r)}
         for r in db.scalars(
             select(ReturnLoadReservation)
             .where(
@@ -289,8 +300,18 @@ def check_live(db, row, *, completed=False):
         "Both parties must remain active and verified",
         409,
     )
+    from app.services.return_routing import cached_route
+
     candidate = recommend(
-        load, truck, parent, projection, pref, operator.data, owner.data, matching_config(db)
+        load,
+        truck,
+        parent,
+        projection,
+        pref,
+        operator.data,
+        owner.data,
+        matching_config(db),
+        cached_route(db, projection["location"], load["origin"]),
     )
     require(candidate, "The return pickup can no longer be met or compliance needs attention", 409)
     match_model, trip_model = MODELS["matches"], MODELS["trips"]

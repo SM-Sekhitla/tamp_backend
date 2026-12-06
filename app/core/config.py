@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     photon_url: str = "https://photon.komoot.io"
     tomtom_url: str = "https://api.tomtom.com"
     tomtom_api_key: str = ""
+    return_load_road_routing_enabled: bool = False  # Explicit location-sharing opt-in.
     routing_provider: str = "valhalla"
     valhalla_url: str = "https://valhalla1.openstreetmap.de"
     match_offer_minutes: int = 30

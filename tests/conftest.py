@@ -22,6 +22,7 @@ os.environ.update(
     AUTH_RATE_LIMIT="1000",
     RATE_LIMIT="10000",
     GEOCODING_PROVIDER="local",
+    RETURN_LOAD_ROAD_ROUTING_ENABLED="false",
 )
 
 from app.controllers.auth import create_party

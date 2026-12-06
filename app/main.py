@@ -36,6 +36,7 @@ async def lifespan(app: FastAPI):
     async def recurring_worker():
         while True:
             try:
+                await refresh_reserved_routes()
                 async with AsyncSessionLocal.begin() as db:
                     await db.run_sync(
                         lambda sync_db: __import__(
@@ -64,6 +65,7 @@ async def lifespan(app: FastAPI):
 
     async def engagement_expiry_worker():
         from app.services.return_reservations import reconcile
+        from app.services.return_routing import refresh_reserved_routes
         while True:
             try:
                 async with AsyncSessionLocal.begin() as db:

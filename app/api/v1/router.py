@@ -810,6 +810,12 @@ async def return_load_recommendations(request: Request, db: AsyncSession = Depen
         require_permission(sync_db, party, "trucks.read")
         require_permission(sync_db, party, "matches.read")
         return list_recommendations(sync_db, party)
+    initial = await db.run_sync(read)
+    if not settings.return_load_road_routing_enabled:
+        return initial
+    await db.rollback()  # No read transaction held across provider I/O.
+    from app.services.return_routing import refresh_routes
+    await refresh_routes([(item["projection"]["location"], item["origin"]) for item in initial["items"]])
     return await db.run_sync(read)
 
 
