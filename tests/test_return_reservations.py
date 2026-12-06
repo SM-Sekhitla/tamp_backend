@@ -297,3 +297,76 @@ def test_return_reservations_require_team_access(client, accounts):
     assert client.get("/api/v1/return-loads/reservations").status_code == 401
     login(client, "driver")
     assert client.get("/api/v1/return-loads/reservations").status_code == 403
+
+
+def test_return_alert_delivery_is_private_and_idempotent(client, accounts):
+    from app.services.return_reservations import announce
+
+    reservation, _ = request_reservation(client, accounts)
+
+    def verify(db):
+        row = db.get(ReturnLoadReservation, reservation["id"])
+        before = list(db.scalars(select(MODELS["notifications"])))
+        inbox = [n for n in before if n.data.get("subjectType") == "RETURN_RESERVATION"]
+        assert inbox
+        assert {n.organisation_id for n in inbox} == {row.supplier_id, row.organisation_id}
+        assert all(n.data["unread"] for n in inbox)
+        inbox[0].data = {**inbox[0].data, "unread": False}
+        db.flush()
+        announce(db, row, "Duplicate retry", "Must not create another alert")
+        assert len(list(db.scalars(select(MODELS["notifications"])))) == len(before)
+        receipts = row.data["notificationDeliveries"]
+        assert all(
+            r["channel"] == "IN_APP" and r["recipientCount"] > 0
+            for event in receipts.values()
+            for r in event.values()
+        )
+
+    db_call(verify)
+
+
+def test_pickup_risk_alert_does_not_repeat_on_worker_ticks(client, accounts):
+    reservation, _ = request_reservation(client, accounts)
+    assert approve(client, reservation).status_code == 200
+
+    def verify(db):
+        row = db.get(ReturnLoadReservation, reservation["id"])
+        parent = needed(db, "trips", "TP-parent")
+        put(db, "trips", {**parent.data, "operationalStatus": "DELAYED"})
+        reconcile(db)
+        assert row.status == "RESERVED"
+        assert "PICKUP_RISK" in row.data["notificationDeliveries"]
+        notifications = MODELS["notifications"]
+        first = len(list(db.scalars(select(notifications))))
+        reconcile(db)
+        assert len(list(db.scalars(select(notifications)))) == first
+
+    db_call(verify)
+
+
+def test_return_pickup_warning_reports_shortfall(client, accounts):
+    from app.services.matching import dt
+    from app.services.return_reservations import warn_delay
+
+    reservation, _ = request_reservation(client, accounts)
+
+    def verify(db):
+        row = db.get(ReturnLoadReservation, reservation["id"])
+        parent = needed(db, "trips", "TP-parent").data
+        closes = dt(row.data["planning"]["pickupWindow"]["to"])
+        preparation = (
+            row.data["preferences"]["turnaroundMinutes"] + row.data["planning"]["travelMinutes"]
+        )
+        parent = {
+            **parent,
+            "etaAt": (closes - timedelta(minutes=preparation) + timedelta(minutes=15)).isoformat(),
+        }
+        warn_delay(db, row, parent)
+        alerts = [
+            n
+            for n in db.scalars(select(MODELS["notifications"]))
+            if n.data["title"] == "Return pickup at risk"
+        ]
+        assert alerts and all("15 minutes after" in n.data["detail"] for n in alerts)
+
+    db_call(verify)

@@ -100,24 +100,77 @@ def authorise(db, party, row):
     return org
 
 
-def announce(db, row, title, detail):
+def announce(db, row, title, detail, *, event_key=None, warning=False):
+    """Persist tenant inbox delivery and its receipt in the same transaction.
+
+    lock_domain serialises reservation writers. A receipt prevents worker/retry
+    duplicates, independently of whether recipients have read their inbox rows.
+    """
     from app.services.notifications import notify_organisation
 
-    for org in {row.supplier_id, row.organisation_id}:
-        notify_organisation(
+    event_key = event_key or f"{row.status}:{len(row.data.get('history', []))}"
+    receipts = dict(row.data.get("notificationDeliveries", {}))
+    event = dict(receipts.get(event_key, {}))
+    for org in sorted({row.supplier_id, row.organisation_id}):
+        if org in event:
+            continue
+        count = notify_organisation(
             db,
             org,
             title=title,
-            detail=detail,
-            subject_type="LOAD",
-            subject_id=row.load_id,
+            detail=f"{row.data.get('registration', 'Truck')} · {detail}",
+            subject_type="RETURN_DISPATCH" if row.status == "ACTIVATED" else "RETURN_RESERVATION",
+            subject_id=row.data.get("activatedTripId", row.id)
+            if row.status == "ACTIVATED"
+            else row.id,
+            tone="warning" if warning else "info",
             role_ids={
                 "ROLE-TRANSPORTER",
                 "ROLE-DISPATCHER",
-                "ROLE-FREIGHT_OWNER",
-                "ROLE-CARGO_OPERATOR",
+                "ROLE-FREIGHT-OWNER",
+                "ROLE-CARGO-OPERATOR",
             },
         )
+        event[org] = {
+            "channel": "IN_APP",
+            "status": "STORED" if count else "NO_RECIPIENTS",
+            "recipientCount": count,
+            "at": iso(),
+        }
+    receipts[event_key] = event
+    row.data = {**row.data, "notificationDeliveries": receipts}
+
+
+def warn_delay(db, row, parent):
+    """One early warning per reservation, before final eligibility may fail."""
+    if parent.get("status") in {"COMPLETED", "CANCELLED"}:
+        return
+    source_match = needed(db, "matches", parent["matchId"]).data
+    source = needed(db, "loads", source_match["loadId"]).data
+    finish = max(dt(source["deliveryBy"]), dt(parent.get("etaAt") or source["deliveryBy"]))
+    ready = max(finish + timedelta(minutes=row.data["preferences"]["turnaroundMinutes"]), now())
+    arrival = ready + timedelta(minutes=row.data["planning"]["travelMinutes"])
+    closes = dt(row.data["planning"]["pickupWindow"]["to"])
+    remaining = int((closes - arrival).total_seconds() // 60)
+    incident = parent.get("operationalStatus") in {"DELAYED", "ACTION_REQUIRED"}
+    if remaining > 30 and not incident:
+        return
+    detail = (
+        f"Estimated next-pickup arrival is {-remaining} minutes after the window closes."
+        if remaining < 0
+        else f"Only {remaining} minutes of estimated pickup buffer remain."
+        if remaining <= 30
+        else "The current trip has an operational delay alert."
+    )
+    announce(
+        db,
+        row,
+        "Return pickup at risk",
+        detail
+        + " Review the reservation in Engagements / Matches & Offers. Times are planning estimates.",
+        event_key="PICKUP_RISK",
+        warning=True,
+    )
 
 
 def record(db, row, party, event, detail):
@@ -529,9 +582,10 @@ def reconcile(db, parent_trip_id=None):
                 if row.status == "RESERVED" and parent["status"] == "COMPLETED":
                     activate(db, row)
                 else:
+                    warn_delay(db, row, parent)
                     check_live(db, row, completed=parent["status"] == "COMPLETED")
         except AppError as exc:
             row.status = "NEEDS_REVIEW"
             record(db, row, None, "RETURN_LOAD_NEEDS_REVIEW", exc.message)
-            announce(db, row, "Return load needs review", exc.message)
+            announce(db, row, "Return load needs review", exc.message, warning=True)
     db.flush()
