@@ -16,27 +16,43 @@ ACTIVE={'NEEDS_DRIVER','OFFERED','READY','IN_PROGRESS','DECLINED'}
 
 def render(db,party,row):
     agreement=db.get(SharedLoadAgreement,row.agreement_id)
-    org=db.info['active_organisation_id']
+    org=db.info.get('active_organisation_id')
+    from app.api.deps import is_admin
+    admin=is_admin(party)
     driver=party.id==row.driver_id and party.data.get('role')=='DRIVER'
     carrier=org==row.supplier_id and party.data.get('role')!='DRIVER'
-    require(carrier or driver or (party.data.get('role')!='DRIVER' and org in (agreement.first_owner_id,agreement.second_owner_id)),'Journey not found',404)
-    owned={s['id'] for s in agreement.data['shipments'] if carrier or driver or s['organisationId']==org}
+    require(admin or carrier or driver or (party.data.get('role')!='DRIVER' and org in (agreement.first_owner_id,agreement.second_owner_id)),'Journey not found',404)
+    owned={s['id'] for s in agreement.data['shipments'] if admin or carrier or driver or s['organisationId']==org}
     value=dict(row.data)
     value['stops']=[stop if stop['loadId'] in owned else {'kind':stop['kind'],'status':stop['status'],'arrivalAt':stop['arrivalAt'],'sharedStop':True} for stop in value['stops']]
     value['allocations']=[{**item,**({'rate':next(s['rate'] for s in agreement.data['shipments'] if s['id']==item['loadId'])} if not driver else {})} for item in value['allocations'] if item['loadId'] in owned]
     value.pop('routes',None)
+    value.pop('commands',None)
+    value.pop('delayAlerts',None)
+    from app.services.shared_operations import tracking
+    value['tracking']=tracking(row, owned)
+    if row.status not in ('IN_PROGRESS','EXCEPTION'):
+        value.pop('livePosition',None)
+    for allocation in value['allocations']:
+        feedback=allocation.get('rating')
+        if feedback:
+            allocation['rating']={key:feedback[key] for key in ('companyStars','driverStars','comment','at')}
+        allocation['canRate']=party.data.get('role')=='FREIGHT_OWNER' and party.data.get('verification')=='VERIFIED' and not party.data.get('suspended') and not admin and not carrier and allocation['status']=='DELIVERED' and not feedback
+    value['exceptions']=[{**item,'loadIds':[ident for ident in item['loadIds'] if ident in owned]} for item in value.get('exceptions',[]) if any(ident in owned for ident in item['loadIds'])]
+    value['canCancel']=not driver and row.status in ('NEEDS_DRIVER','OFFERED','READY','DECLINED') and not any(item.get('pickupProof') for item in row.data['allocations'])
+    value['isAdmin']=admin
     if driver:
         value['allocations']=[{key:val for key,val in item.items() if key!='invoiceId'} for item in value['allocations']]
-    if not carrier and not driver and all(item['status']=='DELIVERED' for item in value['allocations']):
+    if not carrier and not driver and all(item['status'] in ('DELIVERED','CANCELLED') for item in value['allocations']):
         value.pop('livePosition',None)
     return {**value,'id':row.id,'status':row.status,'isDriver':driver,'isTransporter':carrier,'driverId':row.driver_id,'agreementId':row.agreement_id}
 
 
 def listing(db,party):
-    org=db.info['active_organisation_id']
+    org=db.info.get('active_organisation_id')
     statement=select(SharedJourney)
     if party.data['role']=='DRIVER': statement=statement.where(SharedJourney.driver_id==party.id,SharedJourney.supplier_id==org)
-    else:
+    elif party.data['role'] not in ('ADMIN','system_super_user'):
         ids=select(SharedLoadAgreement.id).where((SharedLoadAgreement.supplier_id==org)|(SharedLoadAgreement.first_owner_id==org)|(SharedLoadAgreement.second_owner_id==org))
         statement=statement.where(SharedJourney.agreement_id.in_(ids))
     return [render(db,party,row) for row in db.scalars(statement.order_by(SharedJourney.id.desc()).limit(100))]
@@ -45,7 +61,7 @@ def listing(db,party):
 def activate(db,party,ident,payload):
     lock_domain(db)
     agreement=db.get(SharedLoadAgreement,ident)
-    org=db.info['active_organisation_id']
+    org=db.info.get('active_organisation_id')
     require(agreement and agreement.supplier_id==org and party.data['role']=='TRANSPORTER','Agreement not found',404)
     existing=db.scalar(select(SharedJourney).where(SharedJourney.agreement_id==ident))
     if existing: return render(db,party,existing)
@@ -97,6 +113,7 @@ def activate(db,party,ident,payload):
 def assign(db,party,ident,payload):
     lock_domain(db);row=db.get(SharedJourney,ident)
     require(row and row.supplier_id==db.info['active_organisation_id'],'Journey not found',404)
+    require(not row.data.get('routeNeedsReview'),'Validate the remaining road route before assigning a driver',409)
     require(row.status in ('NEEDS_DRIVER','OFFERED','READY','DECLINED'),'Assignment cannot change after departure',409)
     driver=db.get(Party,payload.driverId)
     member=db.scalar(select(OrganisationMembership).where(OrganisationMembership.organisation_id==row.supplier_id,OrganisationMembership.user_id==payload.driverId,OrganisationMembership.status=='ACTIVE'))
@@ -135,8 +152,9 @@ def act(db,party,ident,payload):
     require(member,'Active driver membership is required',403)
     data=dict(row.data)
     if payload.action=='POSITION':
-        require(row.status=='IN_PROGRESS' and payload.lat is not None and payload.lng is not None and payload.accuracyM is not None,'Active journey and GPS position required',409)
-        row.data={**data,'livePosition':{'lat':payload.lat,'lng':payload.lng,'accuracyM':payload.accuracyM,'at':iso()}}
+        require(row.status in ('IN_PROGRESS','EXCEPTION') and payload.lat is not None and payload.lng is not None and payload.accuracyM is not None,'Active journey and GPS position required',409)
+        from app.services.shared_operations import delay_alerts
+        row.data=delay_alerts(db,row,{**data,'livePosition':{'lat':payload.lat,'lng':payload.lng,'accuracyM':payload.accuracyM,'at':iso()}})
         db.flush();return render(db,party,row)
     if payload.revision==data['revision']-1 and data.get('lastAction')==payload.action: return render(db,party,row)
     require(payload.revision==data['revision'],'Journey changed. Refresh before continuing.',409)
@@ -146,10 +164,13 @@ def act(db,party,ident,payload):
         row.status='READY' if payload.action=='ACCEPT' else 'DECLINED'
         data['reason']=payload.reason
     elif payload.action=='START':
+        require(not data.get('routeNeedsReview'),'The remaining route must be validated before departure',409)
         require(row.status=='READY','Accept the assignment before departure',409)
         from app.services.driver_compliance import require_dispatch_compliance
         require_dispatch_compliance(db,party,row.supplier_id,exclude_shared_journey_id=row.id)
         row.status='IN_PROGRESS'
+        from app.services.shared_operations import milestone
+        milestone(db,row,{a['loadId'] for a in data['allocations'] if a['status']!='CANCELLED'},'Shared journey started','The driver has departed. Follow your own shipment in the shared-load workspace.')
         agreement=db.get(SharedLoadAgreement,row.agreement_id);truck=needed(db,'trucks',agreement.truck_id)
         put(db,'trucks',{**truck.data,'status':'ON_TRIP'})
     else:
@@ -170,12 +191,16 @@ def act(db,party,ident,payload):
                 if delivered:
                     load=needed(db,'loads',item['loadId']);put(db,'loads',{**load.data,'status':'COMPLETED'})
             allocations.append(item)
-        data['allocations']=allocations;data['nextStop']+=1
+        data['allocations']=allocations
+        from app.services.shared_operations import milestone
+        waybill=next(a['waybillNumber'] for a in allocations if a['loadId']==stop['loadId'])
+        milestone(db,row,{stop['loadId']},'Shared shipment delivered' if stop['kind']=='DELIVERY' else 'Shared shipment collected',f'Waybill {waybill}: handover recorded. Review the proof and shipment status.')
+        from app.services.shared_exceptions import recalculate
+        recalculate(data)
         if stop['kind']=='DELIVERY':
             from app.services.shared_finance import issue
             invoice=issue(db,row,stop['loadId'],allocations=data['allocations'])
             data['allocations']=[{**item,'invoiceId':invoice.id} if item['loadId']==stop['loadId'] else item for item in data['allocations']]
-        data['progressPct']=round(data['nextStop']/len(data['stops'])*100)
         if data['nextStop']==len(data['stops']):
             row.status='COMPLETED';data['completedAt']=iso()
             agreement=db.get(SharedLoadAgreement,row.agreement_id);agreement.status='COMPLETED'

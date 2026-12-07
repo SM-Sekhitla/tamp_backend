@@ -335,3 +335,17 @@ class SharedInvoice(Base):
     supplier_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
     status: Mapped[str] = mapped_column(String(30), index=True)
     data: Mapped[dict] = mapped_column(Json)
+
+
+class FreightContract(Base):
+    __tablename__ = 'freight_contracts'
+    __table_args__ = (UniqueConstraint('organisation_id', 'request_id', name='one_contract_request_per_org'),)
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    organisation_id: Mapped[str] = mapped_column(ForeignKey('organisations.id'), index=True)
+    created_by: Mapped[str] = mapped_column(ForeignKey('users.id'))
+    request_id: Mapped[str] = mapped_column(String(36))
+    status: Mapped[str] = mapped_column(String(30), index=True)
+    revision: Mapped[int] = mapped_column(default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    data: Mapped[dict] = mapped_column(Json)

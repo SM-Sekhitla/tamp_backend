@@ -152,3 +152,16 @@ Use a dedicated test database to run
 `TEST_DATABASE_URL=... .venv/bin/pytest -q tests/test_return_reservations.py`.
 No production database is required for these tests. The complete algorithm and
 UI workflow are documented in the frontend's `docs/TAMP-RETURN-LOAD-MATCHING.md`.
+
+### Freight contract workspace foundation
+
+Migration `y56cd7890e1f` adds company-isolated `freight_contracts`. Apply
+`alembic upgrade head` before deploying the contract UI. The REST endpoints are
+listed in FastAPI OpenAPI under the `contracts` tag at `/api/v1/freight-contracts`.
+`loads.read` grants access to the active Freight Owner organisation's drafts;
+`loads.manage` plus verification grants creation, revision-checked editing and
+archiving. These drafts do not reserve fleet capacity or generate shipments.
+
+Run `TEST_DATABASE_URL=<disposable_test_db_url> .venv/bin/pytest -q tests/test_freight_contracts.py`
+to verify isolation, validation, retry safety, history, permissions and revoked
+membership. The test database is truncated; never use the production database.

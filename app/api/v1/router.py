@@ -11,6 +11,7 @@ from fastapi import (
     File,
     Form,
     Request,
+    Query,
     Response,
     UploadFile,
     WebSocket,
@@ -29,6 +30,7 @@ from app.api.v1.procedures import REGISTRY, dispatch
 from app.core.config import settings
 from app.core.errors import AppError, require, validation_message
 from app.db.session import get_session
+from app.schemas.freight_contracts import ContractArchive, ContractCreate, ContractUpdate, ContractMatching
 from app.schemas.tracking import PositionInput
 from app.services.records import needed, rows
 from app.services.storage import store
@@ -975,8 +977,9 @@ class SharedJourneyAction(BaseModel):
 
 def shared_journey_actor(db,request,*,manage=False,driver=False):
     from app.services.rbac import require_permission
+    from app.api.deps import is_admin
     party=current_party(db,request)
-    require(db.info.get('active_organisation_id'),'Choose an organisation first',403)
+    require(is_admin(party) or db.info.get('active_organisation_id'),'Choose an organisation first',403)
     permission='dispatch.manage' if manage else 'dispatch.respond' if driver or party.data['role']=='DRIVER' else 'matches.read'
     require_permission(db,party,permission)
     if manage or driver: require(party.data.get('verification')=='VERIFIED','Account verification is required',403)
@@ -1061,3 +1064,86 @@ async def shared_invoice_action(invoice_id: str, payload: SharedFinanceAction, r
     result = await db.run_sync(lambda sync: action(sync, shared_finance_actor(sync, request, write=True), invoice_id, payload))
     await db.commit()
     return result
+
+
+class SharedExceptionCommand(BaseModel):
+    model_config = {'extra': 'forbid'}
+    action: Literal['CANCEL_SHIPMENT', 'CANCEL_JOURNEY', 'REPORT', 'RESOLVE', 'VALIDATE_ROUTE']
+    revision: int = Field(ge=0)
+    requestId: str = Field(pattern=r'^[a-zA-Z0-9-]{16,80}$')
+    reason: str = Field(min_length=3, max_length=1000)
+    loadId: str | None = Field(default=None, max_length=80)
+    exceptionId: str | None = Field(default=None, max_length=80)
+    kind: Literal['DELAY', 'BREAKDOWN', 'FAILED_DELIVERY', 'OTHER'] | None = None
+    repost: bool = False
+    routeTokens: list[str] = Field(default_factory=list, max_length=4)
+
+
+@router.post('/api/v1/shared-journeys/{journey_id}/exceptions', tags=['dispatch'])
+async def shared_exception_command(journey_id: str, payload: SharedExceptionCommand, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.shared_exceptions import command
+    result = await db.run_sync(lambda sync: command(sync, current_party(sync, request), journey_id, payload))
+    await db.commit()
+    return result
+
+
+class SharedRatingInput(BaseModel):
+    model_config = {'extra': 'forbid'}
+    loadId: str = Field(min_length=1, max_length=80)
+    companyStars: int = Field(ge=1, le=5, strict=True)
+    driverStars: int = Field(ge=1, le=5, strict=True)
+    comment: str = Field(default='', max_length=1000)
+
+
+@router.post('/api/v1/shared-journeys/{journey_id}/rating', tags=['dispatch'])
+async def shared_delivery_rating(journey_id: str, payload: SharedRatingInput, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.shared_operations import rate
+    result = await db.run_sync(lambda sync: rate(sync, current_party(sync, request), journey_id, payload))
+    await db.commit()
+    return result
+
+
+# Private ongoing freight requirements. These do not mutate operational loads.
+@router.get('/api/v1/freight-contracts', tags=['contracts'])
+async def list_freight_contracts(request: Request, q: str = Query(default='', max_length=160),
+        status: Literal['DRAFT', 'ARCHIVED'] | None = None, offset: int = Query(default=0, ge=0),
+        limit: int = Query(default=25, ge=1, le=100), db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import listing
+    return await db.run_sync(lambda sync: listing(sync, current_party(sync, request), q.strip(), status, offset, limit))
+
+
+@router.get('/api/v1/freight-contracts/{contract_id}', tags=['contracts'])
+async def get_freight_contract(contract_id: str, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import scoped, render
+    return await db.run_sync(lambda sync: render(sync, scoped(sync, current_party(sync, request), contract_id)))
+
+
+@router.post('/api/v1/freight-contracts', tags=['contracts'])
+async def create_freight_contract(payload: ContractCreate, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import create
+    result = await db.run_sync(lambda sync: create(sync, current_party(sync, request), payload))
+    await db.commit()
+    return result
+
+
+@router.put('/api/v1/freight-contracts/{contract_id}', tags=['contracts'])
+async def update_freight_contract(contract_id: str, payload: ContractUpdate, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import update
+    result = await db.run_sync(lambda sync: update(sync, current_party(sync, request), contract_id, payload))
+    await db.commit()
+    return result
+
+
+@router.post('/api/v1/freight-contracts/{contract_id}/archive', tags=['contracts'])
+async def archive_freight_contract(contract_id: str, payload: ContractArchive, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import update
+    result = await db.run_sync(lambda sync: update(sync, current_party(sync, request), contract_id, payload, archive=True))
+    await db.commit()
+    return result
+
+
+@router.post('/api/v1/freight-contracts/{contract_id}/recommendations', tags=['contracts'])
+async def contract_recommendations(contract_id: str, request: Request,
+        payload: ContractMatching, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import recommendations
+    return await db.run_sync(lambda sync: recommendations(sync, current_party(sync, request), contract_id, payload))

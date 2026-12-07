@@ -670,38 +670,10 @@ def sync(db, party, delta):
                 f"{k} saved",
             )
             if k == "ratings":
-                target = db.get(Party, data["rateeId"])
-                ratings = [
-                    r.data["stars"] for r in rows(db, "ratings") if r.data["rateeId"] == target.id
-                ]
-                target.data = {
-                    **target.data,
-                    "ratingCount": len(ratings),
-                    "ratingAvg": round(sum(ratings) / len(ratings), 1)
-                    if len(ratings) >= 3
-                    else None,
-                }
-                # Freight-owner ride feedback also contributes to the assigned
-                # driver's personal reputation while retaining the carrier's
-                # company-level rating above.
-                driver_id = data.get("driverId")
-                if driver_id:
-                    driver = db.get(Party, driver_id)
-                    if driver is not None:
-                        driver_ratings = [
-                            r.data["stars"]
-                            for r in rows(db, "ratings")
-                            if r.data.get("driverId") == driver_id
-                        ]
-                        driver.data = {
-                            **driver.data,
-                            "ratingCount": len(driver_ratings),
-                            "ratingAvg": round(
-                                sum(driver_ratings) / len(driver_ratings), 1
-                            )
-                            if len(driver_ratings) >= 3
-                            else None,
-                        }
+                from app.services.shared_operations import reputation
+                reputation(db, data["rateeId"])
+                if data.get("driverId"):
+                    reputation(db, data["driverId"])
     for k, ids in delta.deleteIds.items():
         if k == "audit":
             continue  # UI truncates its local audit view; history remains immutable.

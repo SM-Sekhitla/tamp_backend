@@ -47,7 +47,7 @@ def issue(db, journey, load_id, *, allocations=None):
             'platformFee': float(fee), 'carrierPayout': float(total - fee),
             'issuedAt': issued.isoformat(), 'dueAt': (issued + timedelta(days=settings.invoice_due_days)).isoformat(),
             'deliveryProofId': allocation['deliveryProof']['id'], 'paidAt': None, 'paidOutAt': None,
-            'holdReason': None, 'events': [{'id': new_id('SE'), 'action': 'ISSUED', 'at': iso()}]})
+            'holdReason': None, 'exceptionHolds': [{'id': item['id'], 'kind': item['kind']} for item in journey.data.get('exceptions', []) if item['status']=='OPEN' and load_id in item['loadIds']], 'events': [{'id': new_id('SE'), 'action': 'ISSUED', 'at': iso()}]})
     db.add(row)
     db.flush()
     from app.services.notifications import notify_organisation
@@ -94,11 +94,13 @@ def action(db, party, ident, payload):
         require(prior['action'] == payload.action and prior['reference'] == reference and prior.get('note') == payload.note, 'This request was already used for a different action', 409)
         return render(row, party, db.info.get('active_organisation_id'))
     operation = payload.action
+    from app.services.shared_exceptions import open_issues
+    journey=db.get(SharedJourney,row.journey_id)
     if operation == 'RECORD_PAYMENT':
         require(row.status == 'ISSUED', 'Only an unpaid issued invoice can be marked paid', 409)
         row.status = 'PAID'; data['paidAt'] = iso()
     elif operation == 'RELEASE_PAYOUT':
-        require(row.status == 'PAID' and not data.get('holdReason'), 'Payment must be recorded and all settlement holds cleared first', 409)
+        require(row.status == 'PAID' and not data.get('holdReason') and not open_issues(journey.data,row.load_id), 'Payment must be recorded and all settlement holds cleared first', 409)
         row.status = 'SETTLED'; data['paidOutAt'] = iso()
     elif operation == 'VOID':
         require(row.status == 'ISSUED', 'Paid invoices cannot be voided; reconcile them separately', 409)
