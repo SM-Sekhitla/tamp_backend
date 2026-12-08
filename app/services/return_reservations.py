@@ -117,7 +117,14 @@ def announce(db, row, title, detail, *, event_key=None, warning=False):
         count = notify_organisation(
             db,
             org,
-            title=title,
+            title=({
+                "Return-load request": "Transporter offer received",
+                "Return-load reservation cancelled": "Transporter offer cancelled",
+                "Return load reserved": "Transporter offer approved",
+                "Return load ready for dispatch": "Shipment ready for dispatch",
+                "Return load needs review": "Transporter offer needs review",
+                "Return pickup at risk": "Shipment pickup at risk",
+            }.get(title, title) if org == row.organisation_id else title),
             detail=f"{row.data.get('registration', 'Truck')} · {detail}",
             subject_type="RETURN_DISPATCH" if row.status == "ACTIVATED" else "RETURN_RESERVATION",
             subject_id=row.data.get("activatedTripId", row.id)
