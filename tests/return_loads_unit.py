@@ -129,6 +129,38 @@ class OrganisationRecommendationsTests(unittest.TestCase):
         self.current=self.current.replace(day=1)
         self.assertEqual(self.listing(status="SCHEDULED",far_away=True)["total"],1)
 
+    def test_explains_pickup_before_current_deadline_and_turnaround(self):
+        self.load["pickupWindow"]["to"]="2026-12-04T12:30:00Z"
+        response=self.listing(status="SCHEDULED")
+        self.assertEqual(response["items"],[])
+        check=response["diagnostics"][0]
+        self.assertEqual(check["readyAt"],"2026-12-04T13:00:00+00:00")
+        self.assertEqual(check["reasons"][0]["code"],"PICKUP_TIMING")
+        self.assertNotIn("ownerId",str(check))
+
+    def test_december_10_pickup_closes_before_outbound_deadline(self):
+        self.current=self.current.replace(day=8)
+        self.active_load["deliveryBy"]="2026-12-10T17:00:00+02:00"
+        self.load["pickupWindow"]={"from":"2026-12-10T10:00:00+02:00","to":"2026-12-10T14:00:00+02:00"}
+        self.load["deliveryBy"]="2026-12-11T17:00:00+02:00"
+        self.truck["alwaysAvailable"]=True
+        response=self.listing(status="SCHEDULED")
+        self.assertEqual(response["items"],[])
+        self.assertEqual(response["diagnostics"][0]["readyAt"],"2026-12-10T18:00:00+02:00")
+        self.assertEqual(response["diagnostics"][0]["reasons"][0]["code"],"PICKUP_TIMING")
+        self.load["pickupWindow"]={"from":"2026-12-10T19:00:00+02:00","to":"2026-12-10T22:00:00+02:00"}
+        self.assertEqual(self.listing(status="SCHEDULED")["total"],1)
+
+    def test_explains_conflicting_reservation_and_disabled_preferences(self):
+        self.assertEqual(self.listing(reserved=True)["diagnostics"][0]["reasons"][0]["code"],"OTHER_RESERVATION")
+        self.assertEqual(self.listing(disabled=True)["diagnostics"][0]["reasons"][0]["code"],"DISABLED")
+
+    def test_explains_failed_vehicle_requirements(self):
+        self.truck["payloadCapacityKg"]=1000
+        check=self.listing()["diagnostics"][0]
+        self.assertEqual(check["reasons"][0]["code"],"VEHICLE_REQUIREMENTS")
+        self.assertIn("Payload capacity",check["reasons"][0]["message"])
+
     def test_join_projects_truck_via_match(self):
         response=self.listing()
         self.assertEqual(response["total"],1)

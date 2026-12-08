@@ -271,11 +271,167 @@ def notify(db, party_id, subject, title):
     )
 
 
+def cancel_shipment(db, party, load, reason):
+    """Owner cancellation closes the shipment even after its last truck withdrew."""
+    require(load["ownerId"] in organisation_user_ids(db, party), "Only the shipment owner may cancel the whole shipment", 403)
+    if load["status"] == "CANCELLED":
+        return {"ok": True, "incidentId": None}
+    # Validate before any trip/vehicle changes; delivered shipments stay immutable.
+    require_transition("load", load["status"], "CANCELLED")
+    description = reason.strip()
+    require(description, "A cancellation reason is required", 400)
+    cancelled_incident_ids = []
+    affected_parties = set()
+    for match_row in rows(db, "matches"):
+        related_match = match_row.data
+        if (
+            related_match["loadId"] != load["id"]
+            or related_match["status"] not in ["ACCEPTED", "CONFIRMED"]
+        ):
+            continue
+        related_truck_row = needed(
+            db, "trucks", related_match["truckPostingId"], True
+        )
+        related_truck = related_truck_row.data
+        related_trip_row = next(
+            (
+                row
+                for row in rows(db, "trips")
+                if row.data["matchId"] == related_match["id"]
+            ),
+            None,
+        )
+        # A completed/cancelled allocation is historical. Its truck may now be on
+        # another job, so never release or take that truck offline again.
+        if related_trip_row and related_trip_row.data["status"] in {"DELIVERED", "COMPLETED", "CANCELLED"}:
+            continue
+        before_pickup = True
+        if related_trip_row and related_trip_row.data["status"] not in [
+            "DELIVERED",
+            "COMPLETED",
+            "CANCELLED",
+        ]:
+            related_trip = related_trip_row.data
+            before_pickup = related_trip["status"] in [
+                "SCHEDULED",
+                "EN_ROUTE_PICKUP",
+                "AT_PICKUP",
+            ]
+            incident = dict(
+                id=new_id("IN"),
+                tripId=related_trip["id"],
+                loadId=load["id"],
+                truckId=related_truck["id"],
+                kind="CANCELLATION",
+                description=description,
+                status="OPEN",
+                delayMinutes=None,
+                reportedById=party.id,
+                reportedByRole=party.data["role"],
+                reportedAt=iso(),
+                location=None,
+            )
+            put(db, "incidents", incident, party.id)
+            cancelled_incident_ids.append(incident["id"])
+            require_transition("trip", related_trip["status"], "CANCELLED")
+            put(
+                db,
+                "trips",
+                {
+                    **related_trip,
+                    "status": "CANCELLED",
+                    "operationalStatus": "CANCELLED",
+                    "activeIncidentIds": [
+                        *related_trip.get("activeIncidentIds", []),
+                        incident["id"],
+                    ],
+                    "events": [
+                        *related_trip["events"],
+                        {
+                            "status": "CANCELLED",
+                            "at": iso(),
+                            "byUserId": party.id,
+                            "reason": description,
+                        },
+                    ],
+                },
+            )
+            for dispatch_row in rows(db, "dispatches"):
+                dispatch = dispatch_row.data
+                if (
+                    dispatch["tripId"] == related_trip["id"]
+                    and dispatch["status"] in ["OFFERED", "ACCEPTED"]
+                ):
+                    require_transition("dispatch", dispatch["status"], "CANCELLED")
+                    put(
+                        db,
+                        "dispatches",
+                        {
+                            **dispatch,
+                            "status": "CANCELLED",
+                            "respondedAt": iso(),
+                            "timeline": [
+                                *dispatch.get("timeline", []),
+                                {
+                                    "status": "CANCELLED",
+                                    "at": iso(),
+                                    "byUserId": party.id,
+                                    "reason": description,
+                                },
+                            ],
+                        },
+                    )
+        if related_match["status"] in ["ACCEPTED", "CONFIRMED"]:
+            require_transition("match", related_match["status"], "WITHDRAWN")
+            put(db, "matches", {**related_match, "status": "WITHDRAWN"})
+            put(
+                db,
+                "trucks",
+                {
+                    **related_truck,
+                    "status": "AVAILABLE" if before_pickup else "OFFLINE",
+                },
+            )
+            affected_parties.add(related_truck["transporterId"])
+            if related_truck.get("driverId"):
+                affected_parties.add(related_truck["driverId"])
+    # Close outstanding proposals as well; they must not remain in inbox counts.
+    for match_row in rows(db, "matches"):
+        proposal = match_row.data
+        if proposal["loadId"] == load["id"] and proposal["status"] in {"SUGGESTED", "OFFERED"}:
+            put(db, "matches", {**proposal, "status": "WITHDRAWN", "excludedFromRematch": True})
+    for hold_row in rows(db, "reservations"):
+        hold = hold_row.data
+        if hold.get("loadId") == load["id"] and hold.get("status") == "RESERVED":
+            put(db, "reservations", {**hold, "status": "RELEASED"})
+    put(db, "loads", {**load, "status": "CANCELLED"})
+    for party_id in affected_parties - {party.id}:
+        notify(db, party_id, load["id"], "Shipment cancelled")
+    audit(
+        db,
+        party,
+        "LOAD_CANCELLED",
+        "LOAD",
+        load["id"],
+        description,
+    )
+    return {
+        "ok": True,
+        "incidentId": cancelled_incident_ids[0]
+        if cancelled_incident_ids
+        else None,
+    }
+
+
 def handle(action, data, db, request, response, party):
     d = data.model_dump(mode="json", exclude_none=True)
     lock_domain(db)
     expire_stale_engagements(db)
     load = needed(db, "loads", d["loadId"], True).data
+    # Whole-shipment cancellation must not depend on finding a live match.
+    # In particular, replacement-needed shipments can have no live allocations.
+    if action == "cancelTrip" and not d.get("truckId") and not d.get("tripId") and load["ownerId"] in organisation_user_ids(db, party):
+        return cancel_shipment(db, party, load, d["reason"])
     target_trip = None
     target_match_id = None
     if d.get("tripId"):
@@ -465,146 +621,6 @@ def handle(action, data, db, request, response, party):
         return {"ok": True, "matchId": match["id"]}
     if action in ["reportIncident", "cancelTrip"]:
         owner = load["ownerId"] in organisation_user_ids(db, party)
-        # Cancelling a shipment from the freight-owner side is a load-level
-        # operation. A fleet requirement can have several confirmed matches,
-        # trips and dispatch assignments; cancelling only the first one leaves
-        # the other vehicles incorrectly reserved.
-        if action == "cancelTrip" and owner and not d.get("truckId"):
-            description = d["reason"].strip()
-            require(description, "A cancellation reason is required", 400)
-            cancelled_incident_ids = []
-            affected_parties = set()
-            affected = False
-            for match_row in rows(db, "matches"):
-                related_match = match_row.data
-                if (
-                    related_match["loadId"] != load["id"]
-                    or related_match["status"] not in ["ACCEPTED", "CONFIRMED"]
-                ):
-                    continue
-                related_truck_row = needed(
-                    db, "trucks", related_match["truckPostingId"], True
-                )
-                related_truck = related_truck_row.data
-                related_trip_row = next(
-                    (
-                        row
-                        for row in rows(db, "trips")
-                        if row.data["matchId"] == related_match["id"]
-                    ),
-                    None,
-                )
-                before_pickup = True
-                if related_trip_row and related_trip_row.data["status"] not in [
-                    "DELIVERED",
-                    "COMPLETED",
-                    "CANCELLED",
-                ]:
-                    related_trip = related_trip_row.data
-                    before_pickup = related_trip["status"] in [
-                        "SCHEDULED",
-                        "EN_ROUTE_PICKUP",
-                        "AT_PICKUP",
-                    ]
-                    incident = dict(
-                        id=new_id("IN"),
-                        tripId=related_trip["id"],
-                        loadId=load["id"],
-                        truckId=related_truck["id"],
-                        kind="CANCELLATION",
-                        description=description,
-                        status="OPEN",
-                        delayMinutes=None,
-                        reportedById=party.id,
-                        reportedByRole=party.data["role"],
-                        reportedAt=iso(),
-                        location=None,
-                    )
-                    put(db, "incidents", incident, party.id)
-                    cancelled_incident_ids.append(incident["id"])
-                    require_transition("trip", related_trip["status"], "CANCELLED")
-                    put(
-                        db,
-                        "trips",
-                        {
-                            **related_trip,
-                            "status": "CANCELLED",
-                            "operationalStatus": "CANCELLED",
-                            "activeIncidentIds": [
-                                *related_trip.get("activeIncidentIds", []),
-                                incident["id"],
-                            ],
-                            "events": [
-                                *related_trip["events"],
-                                {
-                                    "status": "CANCELLED",
-                                    "at": iso(),
-                                    "byUserId": party.id,
-                                    "reason": description,
-                                },
-                            ],
-                        },
-                    )
-                    for dispatch_row in rows(db, "dispatches"):
-                        dispatch = dispatch_row.data
-                        if (
-                            dispatch["tripId"] == related_trip["id"]
-                            and dispatch["status"] in ["OFFERED", "ACCEPTED"]
-                        ):
-                            require_transition("dispatch", dispatch["status"], "CANCELLED")
-                            put(
-                                db,
-                                "dispatches",
-                                {
-                                    **dispatch,
-                                    "status": "CANCELLED",
-                                    "respondedAt": iso(),
-                                    "timeline": [
-                                        *dispatch.get("timeline", []),
-                                        {
-                                            "status": "CANCELLED",
-                                            "at": iso(),
-                                            "byUserId": party.id,
-                                            "reason": description,
-                                        },
-                                    ],
-                                },
-                            )
-                if related_match["status"] in ["ACCEPTED", "CONFIRMED"]:
-                    require_transition("match", related_match["status"], "WITHDRAWN")
-                    put(db, "matches", {**related_match, "status": "WITHDRAWN"})
-                    put(
-                        db,
-                        "trucks",
-                        {
-                            **related_truck,
-                            "status": "AVAILABLE" if before_pickup else "OFFLINE",
-                        },
-                    )
-                    affected = True
-                    affected_parties.add(related_truck["transporterId"])
-                    if related_truck.get("driverId"):
-                        affected_parties.add(related_truck["driverId"])
-            require(affected, "No active shipment assignment was found", 409)
-            if load["status"] != "CANCELLED":
-                require_transition("load", load["status"], "CANCELLED")
-            put(db, "loads", {**load, "status": "CANCELLED"})
-            for party_id in affected_parties - {party.id}:
-                notify(db, party_id, load["id"], "Shipment cancelled")
-            audit(
-                db,
-                party,
-                "LOAD_CANCELLED",
-                "LOAD",
-                load["id"],
-                description,
-            )
-            return {
-                "ok": True,
-                "incidentId": cancelled_incident_ids[0]
-                if cancelled_incident_ids
-                else None,
-            }
         trip = next(
             (r.data for r in rows(db, "trips") if r.data["matchId"] == match["id"]),
             None,

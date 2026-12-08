@@ -52,15 +52,22 @@ def project(trip, load, truck, preference, current):
     }
 
 
-def recommend(load, truck, trip, projection, preference, operator, owner, config, road=None):
+def recommend(load, truck, trip, projection, preference, operator, owner, config, road=None, exclusions=None):
+    def excluded(code, message):
+        if exclusions is not None:
+            exclusions.append({"code": code, "message": message})
+        return None
+
     km = distance(projection["location"], load["origin"])
     # Deterministic planning estimate, explicitly returned to callers as approximate.
     travel_minutes = km / 50 * 60
     if road:
         km, travel_minutes = road["distanceKm"], road["durationMin"]
     arrival = dt(projection["readyAt"]) + timedelta(minutes=travel_minutes)
-    if km > preference["radiusKm"] or arrival > dt(load["pickupWindow"]["to"]):
-        return None
+    if km > preference["radiusKm"]:
+        return excluded("PICKUP_RADIUS", "Next pickup is outside this truck’s return-load radius.")
+    if arrival > dt(load["pickupWindow"]["to"]):
+        return excluded("PICKUP_TIMING", "Estimated availability after the current delivery, turnaround and travel is later than the next pickup window closes.")
     projected = deepcopy(truck)
     if truck.get("alwaysAvailable"):
         projected["availableTo"] = max(dt(truck["availableTo"]), dt(load["deliveryBy"])).isoformat()
@@ -80,7 +87,7 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
             }
         ]
     if load.get("volumeM3") and (truck.get("volumeCapacityM3") or 0) < load["volumeM3"]:
-        return None
+        return excluded("VOLUME", "Declared cargo volume exceeds the truck’s volume capacity.")
     result = score(
         load,
         projected,
@@ -88,10 +95,13 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
         owner,
         {**config, "maxPickupRadiusKm": min(config["maxPickupRadiusKm"], preference["radiusKm"])},
     )
-    if not result["passed"] or result["score"] < config["minimumScore"]:
-        return None
+    if not result["passed"]:
+        failed = ", ".join(rule["label"] for rule in result["hardFilterResults"] if not rule["passed"])
+        return excluded("VEHICLE_REQUIREMENTS", "Vehicle or company requirements not met: " + failed + ".")
+    if result["score"] < config["minimumScore"]:
+        return excluded("MINIMUM_SCORE", f"Match score {result['score']:g}/100 is below the platform minimum of {config['minimumScore']:g}/100.")
     if dt(load["deliveryBy"]) > dt(projected["availableTo"]):
-        return None
+        return excluded("AVAILABILITY_END", "The next delivery ends after the truck’s availability window.")
     from app.services.return_reservations import commercial_terms, digest
 
     review_hash = digest(
@@ -214,39 +224,59 @@ def list_recommendations(db, party):
 
     future_slots = Counter(r.load_id for r in future_rows if r.status == "RESERVED")
     results, fleet = [], []
+    diagnostics = []
     for truck in trucks:
         pref = {**DEFAULTS, **preference_rows.get(f"return-load:{truck['id']}", {})}
         fleet.append(
             {"id": truck["id"], "registration": truck["registration"], "preferences": pref}
         )
         commitments = [t for t in trips if t["truckId"] == truck["id"] and t["status"] in ACTIVE]
-        if (
-            truck["id"] in future_trucks
-            or not pref["enabled"]
-            or truck.get("status") in {"OFFLINE", "EXPIRED"}
-            or len(commitments) != 1
-        ):
+        diagnostic = {"truckId": truck["id"], "registration": truck["registration"], "reasons": [], "eligibleCount": 0}
+        diagnostics.append(diagnostic)
+        reasons = diagnostic["reasons"]
+        if truck["id"] in future_trucks:
+            reasons.append({"code": "FUTURE_RESERVATION", "message": "This truck already has a future return-load request or reservation. Check Future return loads or its history."})
+            continue
+        if not pref["enabled"]:
+            reasons.append({"code": "DISABLED", "message": "Return-load suggestions are disabled in this truck’s preferences."})
+            continue
+        if truck.get("status") in {"OFFLINE", "EXPIRED"}:
+            reasons.append({"code": "TRUCK_UNAVAILABLE", "message": "This truck is offline or its posting has expired."})
+            continue
+        if len(commitments) != 1:
+            reasons.append({"code": "TRIP_COMMITMENTS", "message": "This truck needs exactly one scheduled or ongoing freight trip. No trip or multiple unfinished trips prevent return-load planning."})
             continue
         trip = commitments[0]
+        diagnostic["parentTripStatus"] = trip["status"]
         if any(
             r["truckId"] == truck["id"]
             and r.get("status") == "RESERVED"
             and r.get("loadId") != trip["loadId"]
             for r in reservations
         ):
+            reasons.append({"code": "OTHER_RESERVATION", "message": "This truck has another reserved load in addition to its current trip."})
             continue
         current_load = loads.get(trip["loadId"])
         if not current_load:
+            reasons.append({"code": "CURRENT_LOAD_MISSING", "message": "The current trip’s shipment is unavailable. Ask your administrator to review its allocation."})
             continue
+        diagnostic["currentDeliveryBy"] = current_load.get("deliveryBy")
         projection = project(trip, current_load, truck, pref, current)
         if not projection:
+            reasons.append({"code": "COMPLETION_ESTIMATE", "message": "The current delivery deadline is missing, overdue, or outside the truck’s availability. Update the current shipment’s delivery schedule before planning the next job."})
             continue
+        diagnostic["readyAt"] = projection["readyAt"]
+        diagnostic["turnaroundMinutes"] = pref["turnaroundMinutes"]
+        candidate_count = 0
         for load in loads.values():
-            if future_slots[load["id"]] >= max(1, int(load.get("trucksRequired") or 1)):
-                continue
             if load["id"] == current_load["id"] or load["status"] != "POSTED":
                 continue
+            candidate_count += 1
+            if future_slots[load["id"]] >= max(1, int(load.get("trucksRequired") or 1)):
+                reasons.append({"code": "LOAD_RESERVED", "message": "All required future slots on a posted load are already reserved."})
+                continue
             if load.get("organisationId") == org or load["ownerId"] == truck["transporterId"]:
+                reasons.append({"code": "OWN_COMPANY", "message": "Loads posted by this truck’s own company are not marketplace return-load recommendations."})
                 continue
             if any(
                 m["loadId"] == load["id"]
@@ -254,6 +284,7 @@ def list_recommendations(db, party):
                 and m.get("status") in {"REJECTED", "DECLINED", "ACCEPTED", "CONFIRMED"}
                 for m in matches.values()
             ):
+                reasons.append({"code": "EXISTING_DECISION", "message": "A posted load already has an accepted, confirmed, declined or rejected match with this truck. Review its existing engagement."})
                 continue
             owner = parties.get(load["ownerId"], {})
             operator = parties.get(truck["transporterId"], {})
@@ -269,14 +300,26 @@ def list_recommendations(db, party):
                 owner,
                 config,
                 cached_route(db, projection["location"], load["origin"]),
+                exclusions=reasons,
             )
             if candidate:
                 # Publish only the details required to review the recommendation.
                 results.append(candidate)
+                diagnostic["eligibleCount"] += 1
+        if not candidate_count:
+            reasons.append({"code": "NO_POSTED_LOADS", "message": "There are no other posted loads to compare yet."})
+    # Aggregate explanations without exposing rejected loads or other companies’ private records.
+    for diagnostic in diagnostics:
+        grouped = {}
+        for reason in diagnostic["reasons"]:
+            key = (reason["code"], reason["message"])
+            grouped.setdefault(key, {**reason, "count": 0})["count"] += 1
+        diagnostic["reasons"] = list(grouped.values())[:20]
     results.sort(key=lambda item: (-item["score"], item["emptyKm"], item["loadId"]))
     return {
         "items": results[:100],
         "total": len(results),
+        "diagnostics": diagnostics,
         "trucks": fleet,
         "generatedAt": current.isoformat(),
     }
