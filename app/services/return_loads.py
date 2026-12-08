@@ -1,4 +1,9 @@
-"""Read-only projected next-job matching; never changes truck/trip state."""
+"""Plan next jobs from confirmation onward; never change the current allocation.
+
+Search around the final delivery, not the live truck position. Each read uses
+current posted loads and completion estimates so early and en-route planning
+share the same eligibility rules and conditional reservation workflow.
+"""
 
 from copy import deepcopy
 from datetime import timedelta
@@ -20,6 +25,10 @@ def preferences(db, truck_id):
 
 
 def project(trip, load, truck, preference, current):
+    # A confirmed SCHEDULED trip is eligible before departure, with no progress
+    # or distance-to-destination gate. Terminal trips use normal matching again.
+    if trip.get("status", "SCHEDULED") not in ACTIVE:
+        return None
     # deliveryBy is a conservative fallback when no operational ETA is available.
     completion = load.get("deliveryBy")
     # Operational ETA can describe a pickup or intermediate stop. Never use it
@@ -102,6 +111,8 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
         "reviewHash": review_hash,
         "id": f"{trip['id']}:{load['id']}",
         "tripId": trip["id"],
+        "parentTripStatus": trip.get("status", "SCHEDULED"),
+        "planningPhase": "BEFORE_DEPARTURE" if trip.get("status", "SCHEDULED") == "SCHEDULED" else "DURING_JOURNEY",
         "truckId": truck["id"],
         "registration": truck["registration"],
         "loadId": load["id"],

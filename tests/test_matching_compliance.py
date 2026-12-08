@@ -99,3 +99,11 @@ def test_fleet_plan_prefers_largest_carrier_then_uses_fewest_companies():
         item["selectedForFleetPlan"] for item in plan["metadata"].values()
     ) == 10
 
+
+
+def test_load_specific_body_selection_preserves_cargo_compatibility():
+    result = _record("VERIFIED")
+    load = {"cargoType": "GENERAL_PALLETISED", "requiredBodyTypes": ["FLATBED"], "weightKg": 10000, "origin": result["truck"]["currentLocation"], "destination": result["truck"]["currentLocation"], "pickupWindow": {"from": "2030-01-01T08:00:00+00:00", "to": "2030-01-01T14:00:00+00:00"}}
+    assert not score(load, result["truck"], result["operator"], result["operator"])["passed"]
+    load["requiredBodyTypes"] = ["TAUTLINER"]
+    assert score(load, result["truck"], result["operator"], result["operator"])["passed"]

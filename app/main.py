@@ -42,6 +42,11 @@ async def lifespan(app: FastAPI):
                             "app.services.recurring_loads", fromlist=["materialize_recurring_loads"]
                         ).materialize_recurring_loads(sync_db)
                     )
+                    await db.run_sync(
+                        lambda sync_db: __import__(
+                            "app.services.freight_contracts", fromlist=["materialize_contract_loads"]
+                        ).materialize_contract_loads(sync_db)
+                    )
             except Exception:
                 logging.getLogger("tamp.recurring_loads").exception("Recurring load worker failed")
             await asyncio.sleep(60)

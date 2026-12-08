@@ -30,7 +30,7 @@ from app.api.v1.procedures import REGISTRY, dispatch
 from app.core.config import settings
 from app.core.errors import AppError, require, validation_message
 from app.db.session import get_session
-from app.schemas.freight_contracts import ContractArchive, ContractCreate, ContractUpdate, ContractMatching
+from app.schemas.freight_contracts import ContractArchive, ContractCreate, ContractUpdate, ContractMatching, ContractPublish
 from app.schemas.tracking import PositionInput
 from app.services.records import needed, rows
 from app.services.storage import store
@@ -1106,7 +1106,7 @@ async def shared_delivery_rating(journey_id: str, payload: SharedRatingInput, re
 # Private ongoing freight requirements. These do not mutate operational loads.
 @router.get('/api/v1/freight-contracts', tags=['contracts'])
 async def list_freight_contracts(request: Request, q: str = Query(default='', max_length=160),
-        status: Literal['DRAFT', 'ARCHIVED'] | None = None, offset: int = Query(default=0, ge=0),
+        status: Literal['DRAFT', 'PUBLISHED', 'PAUSED', 'ARCHIVED'] | None = None, offset: int = Query(default=0, ge=0),
         limit: int = Query(default=25, ge=1, le=100), db: AsyncSession = Depends(get_session)):
     from app.services.freight_contracts import listing
     return await db.run_sync(lambda sync: listing(sync, current_party(sync, request), q.strip(), status, offset, limit))
@@ -1147,3 +1147,25 @@ async def contract_recommendations(contract_id: str, request: Request,
         payload: ContractMatching, db: AsyncSession = Depends(get_session)):
     from app.services.freight_contracts import recommendations
     return await db.run_sync(lambda sync: recommendations(sync, current_party(sync, request), contract_id, payload))
+
+
+@router.post('/api/v1/freight-contracts/{contract_id}/publish', tags=['contracts'])
+async def publish_freight_contract(contract_id: str, payload: ContractPublish, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import publish
+    result = await db.run_sync(lambda sync: publish(sync, current_party(sync, request), contract_id, payload))
+    await db.commit()
+    return result
+
+
+@router.post('/api/v1/freight-contracts/{contract_id}/pause', tags=['contracts'])
+async def pause_freight_contract(contract_id: str, payload: ContractArchive, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import pause
+    result = await db.run_sync(lambda sync: pause(sync, current_party(sync, request), contract_id, payload))
+    await db.commit()
+    return result
+
+
+@router.get('/api/v1/freight-contracts/{contract_id}/operations', tags=['contracts'])
+async def freight_contract_operations(contract_id: str, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.freight_contracts import operations
+    return await db.run_sync(lambda sync: operations(sync, current_party(sync, request), contract_id))

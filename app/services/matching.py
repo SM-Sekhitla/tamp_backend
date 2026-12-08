@@ -120,7 +120,7 @@ def score(load, truck, operator, owner, config=None):
     vehicle_verified = truck.get("vehicleVerification") in (None, "VERIFIED")
     tests = [
         ("R-CAPACITY", "Payload capacity", truck["payloadCapacityKg"] >= load["weightKg"]),
-        ("R-BODY", "Compatible equipment", truck["bodyType"] in BODIES[load["cargoType"]]),
+        ("R-BODY", "Compatible equipment", truck["bodyType"] in BODIES[load["cargoType"]] and truck["bodyType"] in load.get("requiredBodyTypes", BODIES[load["cargoType"]])),
         ("R-WINDOW", "Availability overlaps pickup", end >= start),
         ("R-RADIUS", f"Within {radius:g} km", km <= radius),
         ("R-STATUS", "Truck available", truck["status"] == "AVAILABLE"),

@@ -4,7 +4,7 @@ Run: .venv/bin/python -m unittest tests.return_loads_unit -v
 import unittest
 from copy import deepcopy
 from datetime import datetime, timezone
-from app.services.return_loads import project, recommend, DEFAULTS
+from app.services.return_loads import project, recommend, DEFAULTS, ACTIVE
 from app.services.matching import DEFAULT_MATCHING_CONFIG
 
 POINT = {"lat": -25.75, "lng": 28.23, "label": "Pretoria", "province": "GP"}
@@ -29,6 +29,11 @@ class ReturnLoadTests(unittest.TestCase):
         p=project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)
         self.assertEqual(p["readyAt"], "2026-12-04T13:00:00+00:00")
         self.assertEqual(p["location"], POINT)
+    def test_terminal_projection_is_not_available_for_new_reservations(self):
+        for status in ("CANCELLED", "COMPLETED"):
+            self.trip["status"]=status
+            self.assertIsNone(project(self.trip,self.active_load,self.truck,DEFAULTS,self.current))
+
     def test_pickup_eta_cannot_bring_final_availability_forward(self):
         self.trip["etaAt"]="2026-12-04T09:00:00Z"
         self.assertEqual(project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)["readyAt"], "2026-12-04T13:00:00+00:00")
@@ -76,13 +81,15 @@ class OrganisationRecommendationsTests(unittest.TestCase):
     """Exercise the record joins and organisation-scoped query orchestration."""
     setUp = ReturnLoadTests.setUp
 
-    def listing(self, *, reserved=False, disabled=False):
+    def listing(self, *, reserved=False, disabled=False, status="IN_TRANSIT", far_away=False, has_candidate=True):
         from types import SimpleNamespace as Row
         from unittest.mock import MagicMock, patch
         from app.services.return_loads import list_recommendations
         truck={**self.truck,"transporterId":"C1"}
+        if far_away:
+            truck["currentLocation"]={**POINT,"lat":-33.9,"lng":18.4}
         match={"id":"M1","truckPostingId":"T1","loadId":"L1","status":"CONFIRMED"}
-        trip={**self.trip,"matchId":"M1","status":"IN_TRANSIT"}
+        trip={**self.trip,"matchId":"M1","status":status}
         active={**self.active_load,"id":"L1","ownerId":"O1","status":"CONFIRMED"}
         candidate={**self.load,"ownerId":"O1","status":"POSTED"}
         db=MagicMock(); db.info={"active_organisation_id":"ORG1"}; db.get.return_value=None
@@ -90,7 +97,7 @@ class OrganisationRecommendationsTests(unittest.TestCase):
             [Row(data=truck)], [Row(id="M1",data=match)], [Row(match_id="M1",data=trip)],
             [Row(key="return-load:T1",value={**DEFAULTS,"enabled":not disabled})],
             [Row(data={"truckId":"T1","loadId":"OTHER","status":"RESERVED"})] if reserved else [],
-            [Row(id="L1",data=active),Row(id="L2",data=candidate)],
+            [Row(id="L1",data=active)] + ([Row(id="L2",data=candidate)] if has_candidate else []),
             [Row(id="C1",data=self.party),Row(id="O1",data=self.party)],
             [],  # No future reservations in these recommendation fixtures.
         ]
@@ -100,6 +107,28 @@ class OrganisationRecommendationsTests(unittest.TestCase):
         self.assertIn("organisation_id",str(first_query))
         self.assertIn("ORG1",first_query.compile().params.values())
         return response
+    def test_recommends_before_departure_and_at_every_journey_stage(self):
+        for status in sorted(ACTIVE):
+            with self.subTest(status=status):
+                response=self.listing(status=status, far_away=True)
+                self.assertEqual(response["total"],1)
+                item=response["items"][0]
+                self.assertEqual(item["emptyKm"],0)  # Final destination, not live position.
+                self.assertEqual(item["parentTripStatus"],status)
+                self.assertEqual(item["planningPhase"],"BEFORE_DEPARTURE" if status=="SCHEDULED" else "DURING_JOURNEY")
+
+    def test_newly_posted_load_appears_on_next_read_before_departure(self):
+        self.assertEqual(self.listing(status="SCHEDULED",has_candidate=False)["total"],0)
+        self.assertEqual(self.listing(status="SCHEDULED",has_candidate=True)["total"],1)
+
+    def test_terminal_trips_do_not_reserve_future_work(self):
+        for status in ("COMPLETED","CANCELLED"):
+            self.assertEqual(self.listing(status=status)["total"],0)
+
+    def test_scheduled_trip_can_plan_days_in_advance(self):
+        self.current=self.current.replace(day=1)
+        self.assertEqual(self.listing(status="SCHEDULED",far_away=True)["total"],1)
+
     def test_join_projects_truck_via_match(self):
         response=self.listing()
         self.assertEqual(response["total"],1)

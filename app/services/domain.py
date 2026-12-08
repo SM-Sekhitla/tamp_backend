@@ -308,6 +308,10 @@ def trip_context(db, trip_id, party):
 
 def sanitize_load(db, party, data, old=None, *, asset_move=False):
     organisation_users = organisation_user_ids(db, party)
+    for key in ("contractId", "contractTitle"):
+        data.pop(key, None)
+        if old and old.get(key):
+            data[key] = old[key]
     linked_move = bool(old and old.get("assetMoveId"))
     require(
         data["ownerId"] in organisation_users

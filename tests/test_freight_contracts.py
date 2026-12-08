@@ -233,3 +233,136 @@ def test_contract_matching_uses_engine_schedule_and_tenant_scope(client, account
     assert client.post(url, json={"weightKg": 0}).status_code == 400
     login(client, "other")
     assert client.post(url, json={"weightKg": 25000}).status_code == 404
+
+
+def test_publish_contract_generates_existing_marketplace_loads_once_and_pauses(
+    client, accounts, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from app.schemas.domain import Load
+    from app.services import freight_contracts
+    from app.services.records import rows
+
+    monkeypatch.setattr(
+        freight_contracts, "now", lambda: datetime(2027, 1, 4, 0, tzinfo=timezone.utc)
+    )
+    record = create(client)
+    url = URL + "/" + record["id"]
+    payload = {"revision": 1, "weightKg": 25000, "pickupWindowHours": 6, "deliveryHours": 24}
+    response = client.post(url + "/publish", json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "PUBLISHED"
+    assert client.post(url + "/publish", json=payload).status_code == 200
+    jobs = client.get(url + "/operations").json()
+    assert len(jobs["jobs"]) == 3
+    assert jobs["weeks"][0]["posted"] == 60
+    loads = db_call(lambda db: [dict(item.data) for item in rows(db, "loads")])
+    assert len(loads) == 3
+    for load in loads:
+        Load.model_validate(load)
+        assert load["trucksRequired"] == 20
+        assert load["offeredRate"]["amount"] == 27500
+        assert load["requiredBodyTypes"] == ["SIDE_TIPPER"]
+    assert db_call(lambda db: freight_contracts.materialize_contract_loads(db)) == 0
+    assert client.put(url, json={**terms(), "revision": 2}).status_code == 409
+    paused = client.post(url + "/pause", json={"revision": 2, "reason": "Shutdown"})
+    assert paused.status_code == 200 and paused.json()["status"] == "PAUSED"
+    monkeypatch.setattr(
+        freight_contracts, "now", lambda: datetime(2027, 1, 11, 0, tzinfo=timezone.utc)
+    )
+    assert db_call(lambda db: freight_contracts.materialize_contract_loads(db)) == 0
+    resumed = client.post(url + "/publish", json={**payload, "revision": 3})
+    assert resumed.status_code == 200, resumed.text
+    assert len(client.get(url + "/operations").json()["jobs"]) == 6
+    login(client, "other")
+    assert client.get(url + "/operations").status_code == 404
+    assert client.post(url + "/publish", json=payload).status_code == 404
+
+
+def test_publish_checks_weekly_departures_and_counts_trucks_independently(
+    client, accounts, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from app.services import freight_contracts
+
+    monkeypatch.setattr(
+        freight_contracts, "now", lambda: datetime(2027, 1, 4, 0, tzinfo=timezone.utc)
+    )
+    record = create(client)
+    url = URL + "/" + record["id"]
+    payload = {"revision": 1, "weightKg": 25000}
+    assert client.post(url + "/publish", json={**payload, "deliveryHours": 1}).status_code == 400
+    changed = client.put(url, json={**terms(), "revision": 1, "loadsPerWeek": 61})
+    assert changed.status_code == 200
+    assert client.post(url + "/publish", json={**payload, "revision": 2}).status_code == 400
+    client.put(url, json={**terms(), "revision": 2})
+    published = client.post(url + "/publish", json={**payload, "revision": 3})
+    assert published.status_code == 200, published.text
+    job = client.get(url + "/operations").json()["jobs"][0]
+
+    from types import SimpleNamespace
+
+    from app.services import records
+
+    original_rows = records.rows
+    monkeypatch.setattr(
+        records,
+        "rows",
+        lambda db, kind: (
+            [
+                SimpleNamespace(data={"loadId": job["id"], "status": "DELIVERED"}),
+                SimpleNamespace(data={"loadId": job["id"], "status": "SCHEDULED"}),
+            ]
+            if kind == "trips"
+            else original_rows(db, kind)
+        ),
+    )
+    result = client.get(url + "/operations").json()
+    assert result["jobs"][0]["completed"] == 1
+    assert result["jobs"][0]["trucksRequired"] == 20
+    assert result["weeks"][0]["completed"] == 1
+
+
+def test_published_contract_enters_existing_matching_engine(client, accounts, monkeypatch):
+    from datetime import datetime, timezone
+
+    from app.services import freight_contracts
+    from app.services.records import rows
+
+    from .conftest import result
+    from .test_workflow import fixtures, sync
+
+    _, truck, _ = fixtures(accounts)
+    truck.update(
+        bodyType="SIDE_TIPPER",
+        currentLocation=terms()["origin"],
+        payloadCapacityKg=30000,
+        availableFrom="2027-01-01T00:00:00+02:00",
+        availableTo="2027-07-01T00:00:00+02:00",
+        licenceExpiry="2028-01-01",
+    )
+    login(client, "carrier")
+    result(sync(client, trucks=[truck]))
+
+    def approve(db):
+        posting = rows(db, "trucks")[0]
+        vehicle = rows(db, "vehicles")[0]
+        vehicle.data = {**vehicle.data, "verification": "VERIFIED"}
+        posting.data = {**posting.data, "vehicleVerification": "VERIFIED"}
+
+    db_call(approve)
+    monkeypatch.setattr(
+        freight_contracts, "now", lambda: datetime(2027, 1, 4, 0, tzinfo=timezone.utc)
+    )
+    record = create(client)
+    response = client.post(
+        URL + "/" + record["id"] + "/publish", json={"revision": 1, "weightKg": 25000}
+    )
+    assert response.status_code == 200, response.text
+    matches = db_call(lambda db: [dict(item.data) for item in rows(db, "matches")])
+    assert len(matches) == 3
+    assert all(
+        item["truckPostingId"] == truck["id"] and item["status"] == "SUGGESTED" for item in matches
+    )

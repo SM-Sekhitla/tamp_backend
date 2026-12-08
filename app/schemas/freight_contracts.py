@@ -83,3 +83,16 @@ class ContractArchive(Input):
 class ContractMatching(Input):
     weightKg: float = Field(gt=0, le=1000000, allow_inf_nan=False)
     pickupWindowHours: int = Field(default=6, ge=1, le=24, strict=True)
+
+
+class ContractPublish(Input):
+    revision: int = Field(ge=1, strict=True)
+    weightKg: float = Field(gt=0, le=200000, allow_inf_nan=False)
+    pickupWindowHours: int = Field(default=6, ge=1, le=24, strict=True)
+    deliveryHours: int = Field(default=24, ge=1, le=720, strict=True)
+
+    @model_validator(mode="after")
+    def delivery_after_window(self):
+        if self.deliveryHours < self.pickupWindowHours:
+            raise ValueError("Delivery allowance must cover the pickup window")
+        return self

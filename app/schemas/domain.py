@@ -177,6 +177,8 @@ class TransportDimensions(Input):
 
 
 class Load(LoadInput):
+    contractId: str | None = Field(default=None, max_length=80)
+    contractTitle: str | None = Field(default=None, max_length=200)
     assetMoveId: str | None = Field(default=None, max_length=80)
     transportDimensions: TransportDimensions | None = None
     id: str = Field(min_length=1, max_length=80)
