@@ -1169,3 +1169,13 @@ async def pause_freight_contract(contract_id: str, payload: ContractArchive, req
 async def freight_contract_operations(contract_id: str, request: Request, db: AsyncSession = Depends(get_session)):
     from app.services.freight_contracts import operations
     return await db.run_sync(lambda sync: operations(sync, current_party(sync, request), contract_id))
+
+
+@router.get("/api/v1/return-loads/upcoming-driver-jobs", tags=["dispatch"])
+async def upcoming_driver_return_jobs(request: Request, db: AsyncSession = Depends(get_session)):
+    from app.services.return_reservations import driver_upcoming
+    def read(sync):
+        party = current_party(sync, request)
+        require(party.data.get("role") == "DRIVER", "Driver access required", 403)
+        return driver_upcoming(sync, party)
+    return await db.run_sync(read)

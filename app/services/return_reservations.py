@@ -67,7 +67,7 @@ def live_rows(db):
 
 def reserved_slots(db, load_id, exclude=None):
     return sum(
-        r.id != exclude
+        r.id != exclude and not r.data.get("confirmedMatchId")
         for r in db.scalars(
             select(ReturnLoadReservation).where(
                 ReturnLoadReservation.load_id == load_id, ReturnLoadReservation.status == "RESERVED"
@@ -78,8 +78,10 @@ def reserved_slots(db, load_id, exclude=None):
 
 def require_slot(db, load, exclude=None):
     matches = MODELS["matches"]
+    own = db.get(ReturnLoadReservation, exclude) if exclude else None
     selected = sum(
-        m.data.get("status") in {"ACCEPTED", "CONFIRMED"}
+        m.id != (own.data.get("confirmedMatchId") if own else None)
+        and m.data.get("status") in {"ACCEPTED", "CONFIRMED"}
         for m in db.scalars(select(matches).where(matches.load_id == load["id"]))
     )
     require(
@@ -243,6 +245,21 @@ def listing(db, party):
     ]
 
 
+def completion_projection(parent, source, pref, current):
+    completion = next(
+        (event.get("at") for event in reversed(parent.get("events", []))
+         if event.get("status") == "COMPLETED" and event.get("at")), None,
+    )
+    require(completion, "Actual delivery completion time is missing", 409)
+    finish = dt(completion)
+    return {
+        "readyAt": max(finish + timedelta(minutes=pref["turnaroundMinutes"]), current).isoformat(),
+        "completedAt": finish.isoformat(),
+        "location": source["destination"],
+        "basis": "ACTUAL_COMPLETION",
+    }
+
+
 def check_live(db, row, *, completed=False):
     load = needed(db, "loads", row.load_id, True).data
     truck_record = needed(db, "trucks", row.truck_id, True)
@@ -261,7 +278,9 @@ def check_live(db, row, *, completed=False):
 
     truck = with_vehicle_verification(db, truck)
     parent = needed(db, "trips", row.parent_trip_id).data
-    require(load["status"] in {"POSTED", "MATCHED"}, "The next load is no longer open", 409)
+    require(load["status"] in {"POSTED", "MATCHED"} or
+            (load["status"] == "CONFIRMED" and row.data.get("confirmedMatchId")),
+            "The next load is no longer open", 409)
     require(
         commercial_terms(load, truck) == row.data["commercialTerms"],
         "Load or vehicle terms changed; review a new return-load request",
@@ -286,14 +305,7 @@ def check_live(db, row, *, completed=False):
     if completed:
         require(parent["status"] == "COMPLETED", "The current trip has not finished", 409)
         # Completion evidence is authoritative; never use an earlier projected deadline.
-        finish = dt(parent["events"][-1]["at"])
-        projection = {
-            "readyAt": max(
-                finish + timedelta(minutes=pref["turnaroundMinutes"]), now()
-            ).isoformat(),
-            "location": source["destination"],
-            "basis": "ACTUAL_COMPLETION",
-        }
+        projection = completion_projection(parent, source, pref, now())
     else:
         projection = project(parent, source, truck, pref, now())
         require(projection is not None, "The current delivery estimate needs updating", 409)
@@ -319,6 +331,8 @@ def check_live(db, row, *, completed=False):
         owner.data,
         matching_config(db),
         cached_route(db, projection["location"], load["origin"]),
+        approved_handover=completed and row.status in {"RESERVED", "NEEDS_REVIEW"}
+        and bool(row.data.get("ownerApproval") and row.data.get("transporterApproval")),
     )
     require(candidate, "The return pickup can no longer be met or compliance needs attention", 409)
     match_model, trip_model = MODELS["matches"], MODELS["trips"]
@@ -460,6 +474,16 @@ def respond(db, party, ident, data, request):
         if row.status == "CANCELLED":
             return payload(row)
         require(data.reason and len(data.reason.strip()) >= 3, "Add a cancellation reason", 400)
+        if row.data.get("confirmedMatchId"):
+            match = needed(db, "matches", row.data["confirmedMatchId"]).data
+            put(db, "matches", {**match, "status": "CANCELLED"})
+            if match.get("activeOfferId"):
+                offer = needed(db, "match_offers", match["activeOfferId"]).data
+                put(db, "match_offers", {**offer, "status": "CANCELLED"})
+            load = needed(db, "loads", row.load_id).data
+            selected = sum(m.data.get("status") in {"ACCEPTED", "CONFIRMED"}
+                           for m in db.scalars(select(MODELS["matches"]).where(MODELS["matches"].load_id == row.load_id)))
+            put(db, "loads", {**load, "status": "MATCHED" if selected else "POSTED"})
         row.status = "CANCELLED"
         record(db, row, party, "RETURN_LOAD_CANCELLED", data.reason.strip())
         announce(db, row, "Return-load reservation cancelled", data.reason.strip())
@@ -470,12 +494,13 @@ def respond(db, party, ident, data, request):
             return payload(row)
         require(row.status == "REQUESTED", "Request needs a fresh review", 409)
         parent = needed(db, "trips", row.parent_trip_id).data
-        check_live(db, row, completed=parent["status"] == "COMPLETED")
+        load, truck, parent, candidate = check_live(db, row, completed=parent["status"] == "COMPLETED")
         row.status = "RESERVED"
         row.data = {
             **row.data,
             "ownerApproval": {"byUserId": party.id, "at": iso(), "ip": client_ip(request)},
         }
+        prepare_waybill(db, row, load, truck, parent, candidate)
         record(
             db,
             row,
@@ -493,17 +518,10 @@ def respond(db, party, ident, data, request):
     return payload(row)
 
 
-def activate(db, row):
-    from app.controllers.commands import business_terms, create_confirmed_trip, stable_hash
-
-    load, truck, parent, candidate = check_live(db, row, completed=True)
-    require(
-        row.data.get("ownerApproval") and row.data.get("transporterApproval"),
-        "Both approvals are required",
-        409,
-    )
-    actor = db.get(Party, row.data["transporterApproval"]["byUserId"])
-    require(actor is not None, "The original approver is unavailable; review this reservation", 409)
+def prepare_waybill(db, row, load, truck, parent, candidate):
+    from app.controllers.commands import business_terms, stable_hash
+    if row.data.get("confirmedMatchId"):
+        return needed(db, "matches", row.data["confirmedMatchId"]).data
     match_id, offer_id = new_id("MT"), new_id("OF")
     match = {
         "id": match_id,
@@ -576,6 +594,23 @@ def activate(db, row):
             else "MATCHED",
         },
     )
+    row.data = {**row.data, "confirmedMatchId": match_id}
+    return match
+
+
+def activate(db, row):
+    from app.controllers.commands import create_confirmed_trip
+
+    load, truck, parent, candidate = check_live(db, row, completed=True)
+    require(
+        row.data.get("ownerApproval") and row.data.get("transporterApproval"),
+        "Both approvals are required",
+        409,
+    )
+    actor = db.get(Party, row.data["transporterApproval"]["byUserId"])
+    require(actor is not None, "The original approver is unavailable; review this reservation", 409)
+    match = prepare_waybill(db, row, load, truck, parent, candidate)
+    match_id = match["id"]
     put(db, "trucks", {**truck, "status": "RESERVED"})
     actor = db.get(Party, row.data["transporterApproval"]["byUserId"])
     result = create_confirmed_trip(db, actor, load, truck, match)
@@ -585,8 +620,18 @@ def activate(db, row):
         "trips",
         {**linked_trip.data, "parentTripId": parent["id"], "returnReservationId": row.id},
     )
+    pickup_late = now() > dt(load["pickupWindow"]["to"])
+    if pickup_late:
+        put(db, "trips", {**needed(db, "trips", result["tripId"]).data,
+            "operationalStatus": "ACTION_REQUIRED",
+            "returnPickupWarning": "Pickup window has passed. Contact the freight owner to confirm collection before dispatch.",
+        })
     row.status = "ACTIVATED"
-    row.data = {**row.data, "activatedTripId": result["tripId"], "activatedMatchId": match_id}
+    row.data = {**row.data, "handover": candidate["projection"], "activatedTripId": result["tripId"], "activatedMatchId": match_id}
+    if pickup_late:
+        announce(db, row, "Return pickup at risk",
+                 "Pickup window has passed. The approved next job is in Dispatch; confirm collection with the freight owner.",
+                 event_key="PICKUP_WINDOW_PASSED", warning=True)
     record(db, row, actor, "RETURN_LOAD_ACTIVATED", f"Created independent trip {result['tripId']}")
     announce(
         db,
@@ -600,20 +645,54 @@ def reconcile(db, parent_trip_id=None):
     from app.services.domain import lock_domain
 
     lock_domain(db)
-    query = select(ReturnLoadReservation).where(ReturnLoadReservation.status.in_(LIVE))
+    query = select(ReturnLoadReservation).where(
+        ReturnLoadReservation.status.in_(LIVE | {"NEEDS_REVIEW"})
+    )
     if parent_trip_id:
         query = query.where(ReturnLoadReservation.parent_trip_id == parent_trip_id)
     for row in db.scalars(query.with_for_update()):
         try:
             with db.begin_nested():
                 parent = needed(db, "trips", row.parent_trip_id).data
-                if row.status == "RESERVED" and parent["status"] == "COMPLETED":
+                if row.status == "NEEDS_REVIEW":
+                    # Recover only timing failures; never revive cancelled work,
+                    # changed terms, compliance failures or withdrawn approvals.
+                    timing_errors = {
+                        "The current delivery estimate needs updating",
+                        "The return pickup can no longer be met or compliance needs attention",
+                    }
+                    detail = (row.data.get("history") or [{}])[-1].get("detail")
+                    if not (parent["status"] == "COMPLETED" and detail in timing_errors
+                            and row.data.get("ownerApproval") and row.data.get("transporterApproval")):
+                        continue
+                if row.status in {"RESERVED", "NEEDS_REVIEW"} and parent["status"] == "COMPLETED":
                     activate(db, row)
                 else:
                     warn_delay(db, row, parent)
-                    check_live(db, row, completed=parent["status"] == "COMPLETED")
+                    load, truck, parent, candidate = check_live(db, row, completed=parent["status"] == "COMPLETED")
+                    if row.status == "RESERVED" and not row.data.get("confirmedMatchId"):
+                        prepare_waybill(db, row, load, truck, parent, candidate)
         except AppError as exc:
             row.status = "NEEDS_REVIEW"
             record(db, row, None, "RETURN_LOAD_NEEDS_REVIEW", exc.message)
             announce(db, row, "Return load needs review", exc.message, warning=True)
     db.flush()
+
+
+def driver_upcoming(db, party):
+    """Driver-safe itinerary only; never expose other fleet jobs or prices."""
+    from app.services.records import rows
+    accepted = {d.data["tripId"] for d in rows(db, "dispatches")
+                if d.data.get("driverId") == party.id and d.data.get("status") == "ACCEPTED"}
+    parents = {t.id for t in rows(db, "trips")
+               if t.data.get("status") not in {"COMPLETED", "CANCELLED"}
+               and (t.id in accepted or (t.data.get("assignedDriverId") == party.id
+                                        and t.data.get("dispatchStatus") == "ASSIGNED"))}
+    return [{"id": r.id, "parentTripId": r.parent_trip_id,
+             "registration": r.data["registration"],
+             "origin": r.data["planning"]["origin"],
+             "destination": r.data["planning"]["destination"],
+             "pickupWindow": r.data["planning"]["pickupWindow"]}
+            for r in db.scalars(select(ReturnLoadReservation).where(
+                ReturnLoadReservation.status == "RESERVED",
+                ReturnLoadReservation.parent_trip_id.in_(parents)))]

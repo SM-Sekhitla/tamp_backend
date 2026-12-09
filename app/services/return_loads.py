@@ -52,7 +52,7 @@ def project(trip, load, truck, preference, current):
     }
 
 
-def recommend(load, truck, trip, projection, preference, operator, owner, config, road=None, exclusions=None):
+def recommend(load, truck, trip, projection, preference, operator, owner, config, road=None, exclusions=None, *, approved_handover=False):
     def excluded(code, message):
         if exclusions is not None:
             exclusions.append({"code": code, "message": message})
@@ -66,7 +66,7 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
     arrival = dt(projection["readyAt"]) + timedelta(minutes=travel_minutes)
     if km > preference["radiusKm"]:
         return excluded("PICKUP_RADIUS", "Next pickup is outside this truck’s return-load radius.")
-    if arrival > dt(load["pickupWindow"]["to"]):
+    if not approved_handover and arrival > dt(load["pickupWindow"]["to"]):
         return excluded("PICKUP_TIMING", "Estimated availability after the current delivery, turnaround and travel is later than the next pickup window closes.")
     projected = deepcopy(truck)
     if truck.get("alwaysAvailable"):
@@ -88,8 +88,15 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
         ]
     if load.get("volumeM3") and (truck.get("volumeCapacityM3") or 0) < load["volumeM3"]:
         return excluded("VOLUME", "Declared cargo volume exceeds the truck’s volume capacity.")
+    # An already approved job may enter dispatch late, with a warning. Do not
+    # rewrite its contractual window or bypass equipment/compliance checks.
+    scoring_load = deepcopy(load)
+    if approved_handover:
+        scoring_load["pickupWindow"]["to"] = max(
+            arrival, dt(load["pickupWindow"]["to"])
+        ).isoformat()
     result = score(
-        load,
+        scoring_load,
         projected,
         operator,
         owner,
@@ -98,7 +105,7 @@ def recommend(load, truck, trip, projection, preference, operator, owner, config
     if not result["passed"]:
         failed = ", ".join(rule["label"] for rule in result["hardFilterResults"] if not rule["passed"])
         return excluded("VEHICLE_REQUIREMENTS", "Vehicle or company requirements not met: " + failed + ".")
-    if result["score"] < config["minimumScore"]:
+    if not approved_handover and result["score"] < config["minimumScore"]:
         return excluded("MINIMUM_SCORE", f"Match score {result['score']:g}/100 is below the platform minimum of {config['minimumScore']:g}/100.")
     if dt(load["deliveryBy"]) > dt(projected["availableTo"]):
         return excluded("AVAILABILITY_END", "The next delivery ends after the truck’s availability window.")
@@ -222,7 +229,7 @@ def list_recommendations(db, party):
     future_trucks = {r.truck_id for r in future_rows}
     from collections import Counter
 
-    future_slots = Counter(r.load_id for r in future_rows if r.status == "RESERVED")
+    future_slots = Counter(r.load_id for r in future_rows if r.status == "RESERVED" and not r.data.get("confirmedMatchId"))
     results, fleet = [], []
     diagnostics = []
     for truck in trucks:

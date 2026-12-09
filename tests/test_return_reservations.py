@@ -116,7 +116,7 @@ def test_approval_preserves_current_trip_and_activates_once(client, accounts):
         assert needed(db, "trucks", "TR-test").data["status"] == "ON_TRIP"
         assert needed(db, "trips", "TP-parent").data["status"] == "IN_TRANSIT"
         assert len(list(db.scalars(select(MODELS["trips"])))) == 1
-        assert reserved_slots(db, "LD-return") == 1
+        assert reserved_slots(db, "LD-return") == 0  # Held by the confirmed match now
         with pytest.raises(AppError):
             require_slot(db, needed(db, "loads", "LD-return").data)
         parent = needed(db, "trips", "TP-parent")
@@ -263,7 +263,7 @@ def test_only_one_future_slot_can_be_approved(client, accounts):
     second = response.json()
     assert approve(client, first).status_code == 200
     assert approve(client, second).status_code == 409
-    assert db_call(lambda db: reserved_slots(db, "LD-return")) == 1
+    assert db_call(lambda db: reserved_slots(db, "LD-return")) == 0
 
 
 def test_failed_activation_rolls_back_all_new_operational_records(client, accounts, monkeypatch):
@@ -285,10 +285,10 @@ def test_failed_activation_rolls_back_all_new_operational_records(client, accoun
         db.flush()
         reconcile(db, "TP-parent")
         assert db.get(ReturnLoadReservation, first["id"]).status == "NEEDS_REVIEW"
-        assert len(list(db.scalars(select(MODELS["matches"])))) == 1
+        assert len(list(db.scalars(select(MODELS["matches"])))) == 2
         assert len(list(db.scalars(select(MODELS["trips"])))) == 1
-        assert len(list(db.scalars(select(MODELS["acceptances"])))) == 0
-        assert needed(db, "loads", "LD-return").data["status"] == "POSTED"
+        assert len(list(db.scalars(select(MODELS["acceptances"])))) == 2
+        assert needed(db, "loads", "LD-return").data["status"] == "CONFIRMED"
 
     db_call(complete)
 
@@ -369,4 +369,74 @@ def test_return_pickup_warning_reports_shortfall(client, accounts):
         ]
         assert alerts and all("15 minutes after" in n.data["detail"] for n in alerts)
 
+    db_call(verify)
+
+
+def test_approval_creates_waybill_before_parent_completion_and_driver_sees_it(client, accounts):
+    reservation, _ = request_reservation(client, accounts)
+    approved = approve(client, reservation).json()
+    assert approved["confirmedMatchId"]
+    def verify(db):
+        match = needed(db, "matches", approved["confirmedMatchId"]).data
+        assert match["status"] == "CONFIRMED"
+        assert needed(db, "loads", "LD-return").data["status"] == "CONFIRMED"
+        assert len(list(db.scalars(select(MODELS["trips"])))) == 1
+        put(db, "dispatches", {"id": "DP-parent", "tripId": "TP-parent", "loadId": "LD-parent",
+            "truckId": "TR-test", "driverId": accounts["driver"]["id"], "status": "ACCEPTED"}, accounts["carrier"]["id"])
+    db_call(verify)
+    login(client, "driver")
+    response = client.get("/api/v1/return-loads/upcoming-driver-jobs")
+    assert response.status_code == 200, response.text
+    jobs = response.json()
+    assert [job["id"] for job in jobs] == [reservation["id"]]
+    assert "rate" not in jobs[0] and "commercialTerms" not in jobs[0]
+    def unassign(db):
+        dispatch = needed(db, "dispatches", "DP-parent").data
+        put(db, "dispatches", {**dispatch, "status": "CANCELLED"})
+    db_call(unassign)
+    assert client.get("/api/v1/return-loads/upcoming-driver-jobs").json() == []
+    login(client, "owner")
+    assert client.get("/api/v1/return-loads/upcoming-driver-jobs").status_code == 403
+
+
+def test_cancelling_confirmed_upcoming_waybill_reopens_load(client, accounts):
+    reservation, _ = request_reservation(client, accounts)
+    approved = approve(client, reservation).json()
+    response = client.post(f"/api/v1/return-loads/reservations/{reservation['id']}/respond", json={
+        "action": "cancel", "termsHash": reservation["termsHash"], "reason": "Customer plans changed"})
+    assert response.status_code == 200, response.text
+    def verify(db):
+        assert needed(db, "matches", approved["confirmedMatchId"]).data["status"] == "CANCELLED"
+        assert needed(db, "loads", "LD-return").data["status"] == "POSTED"
+        assert len(list(db.scalars(select(MODELS["trips"])))) == 1
+    db_call(verify)
+
+
+def test_timing_review_recovers_using_actual_completion_into_same_late_waybill(client, accounts, monkeypatch):
+    from app.services.matching import dt
+    reservation, _ = request_reservation(client, accounts)
+    approved = approve(client, reservation).json()
+    closes = dt(reservation["planning"]["pickupWindow"]["to"])
+    monkeypatch.setattr("app.services.return_reservations.now", lambda: closes + timedelta(minutes=8))
+    def verify(db):
+        parent = needed(db, "trips", "TP-parent")
+        parent.data = {**parent.data, "status": "COMPLETED", "events": [
+            {"status": "COMPLETED", "at": (closes - timedelta(minutes=15)).isoformat()},
+            {"status": "NOTE", "at": (closes + timedelta(minutes=5)).isoformat()}]}
+        reservation_row = db.get(ReturnLoadReservation, reservation["id"])
+        reservation_row.status = "NEEDS_REVIEW"
+        reservation_row.data = {**reservation_row.data, "history": [*reservation_row.data["history"],
+            {"event": "RETURN_LOAD_NEEDS_REVIEW", "detail": "The current delivery estimate needs updating"}]}
+        db.flush()
+        reconcile(db, "TP-parent")
+        reconcile(db, "TP-parent")
+        assert reservation_row.status == "ACTIVATED"
+        assert reservation_row.data["activatedMatchId"] == approved["confirmedMatchId"]
+        assert dt(reservation_row.data["handover"]["completedAt"]) == closes - timedelta(minutes=15)
+        trip = needed(db, "trips", reservation_row.data["activatedTripId"]).data
+        assert trip["operationalStatus"] == "ACTION_REQUIRED"
+        assert "Pickup window has passed" in trip["returnPickupWarning"]
+        assert len(list(db.scalars(select(MODELS["trips"])))) == 2
+        assert len(list(db.scalars(select(MODELS["matches"])))) == 2
+        assert "PICKUP_WINDOW_PASSED" in reservation_row.data["notificationDeliveries"]
     db_call(verify)

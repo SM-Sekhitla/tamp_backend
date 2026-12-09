@@ -25,6 +25,33 @@ class ReturnLoadTests(unittest.TestCase):
     def result(self):
         projection = project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)
         return recommend(self.load, self.truck, self.trip, projection, DEFAULTS, self.party, self.party, self.config)
+    def test_actual_completion_ignores_deadline_eta_and_later_events(self):
+        from app.services.return_reservations import completion_projection
+        parent = {"events": [
+            {"status": "COMPLETED", "at": "2026-12-04T07:00:00Z"},
+            {"status": "NOTE", "at": "2026-12-04T15:00:00Z"}],
+            "etaAt": "2026-12-05T20:00:00Z"}
+        result = completion_projection(parent, self.active_load, DEFAULTS, self.current)
+        self.assertEqual(result["completedAt"], "2026-12-04T07:00:00+00:00")
+        self.assertEqual(result["readyAt"], "2026-12-04T08:00:00+00:00")
+        self.assertEqual(result["basis"], "ACTUAL_COMPLETION")
+
+    def test_approved_late_handover_preserves_window_and_compliance(self):
+        projection = {"readyAt": "2026-12-04T21:00:00Z", "location": POINT}
+        def candidate(**kwargs):
+            return recommend(self.load, self.truck, self.trip, projection, DEFAULTS,
+                             self.party, self.party, self.config, **kwargs)
+        self.assertIsNone(candidate())
+        accepted = candidate(approved_handover=True)
+        self.assertIsNotNone(accepted)
+        self.assertEqual(accepted["pickupWindow"]["to"], "2026-12-04T20:00:00Z")
+        self.assertLess(accepted["pickupBufferMinutes"], 0)
+        self.truck["vehicleVerification"] = "REJECTED"
+        self.assertIsNone(candidate(approved_handover=True))
+        self.truck["vehicleVerification"] = "VERIFIED"
+        self.truck["payloadCapacityKg"] = 1000
+        self.assertIsNone(candidate(approved_handover=True))
+
     def test_projection_adds_turnaround_at_final_destination(self):
         p=project(self.trip, self.active_load, self.truck, DEFAULTS, self.current)
         self.assertEqual(p["readyAt"], "2026-12-04T13:00:00+00:00")
@@ -172,3 +199,43 @@ class OrganisationRecommendationsTests(unittest.TestCase):
         self.assertEqual(self.listing(disabled=True)["items"],[])
 
 if __name__ == "__main__": unittest.main()
+
+
+class ReturnHandoverReconcileTests(unittest.TestCase):
+    def test_completed_parent_recovers_only_timing_review_and_activates_once(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from app.services.return_reservations import reconcile
+        row = SimpleNamespace(status="NEEDS_REVIEW", parent_trip_id="TP-parent", data={
+            "ownerApproval": {"at": "approved"}, "transporterApproval": {"at": "approved"},
+            "history": [{"detail": "The current delivery estimate needs updating"}],
+        })
+        db = MagicMock()
+        db.scalars.side_effect = lambda query: [row] if row.status != "ACTIVATED" else []
+        db.begin_nested.side_effect = lambda: nullcontext()
+        def activate(db, item):
+            item.status = "ACTIVATED"
+        with patch("app.services.domain.lock_domain"), patch(
+            "app.services.return_reservations.needed",
+            return_value=SimpleNamespace(data={"status": "COMPLETED"}),
+        ), patch("app.services.return_reservations.activate", side_effect=activate) as activation:
+            reconcile(db)
+            reconcile(db)
+            self.assertEqual(activation.call_count, 1)
+        # Changed terms and unapproved requests must remain under review.
+        row.status = "NEEDS_REVIEW"
+        row.data["history"] = [{"detail": "Load or vehicle terms changed"}]
+        with patch("app.services.domain.lock_domain"), patch(
+            "app.services.return_reservations.needed",
+            return_value=SimpleNamespace(data={"status": "COMPLETED"}),
+        ), patch("app.services.return_reservations.activate") as activation:
+            reconcile(db)
+            activation.assert_not_called()
+
+    def test_missing_actual_completion_is_not_replaced_with_estimate(self):
+        from app.core.errors import AppError
+        from app.services.return_reservations import completion_projection
+        with self.assertRaises(AppError):
+            completion_projection({"events": []}, {"destination": POINT}, DEFAULTS,
+                                  datetime(2026, 12, 4, tzinfo=timezone.utc))
