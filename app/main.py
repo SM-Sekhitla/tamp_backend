@@ -81,6 +81,8 @@ async def lifespan(app: FastAPI):
                         ).expire_stale_engagements(sync_db)
                     )
                     await db.run_sync(reconcile)
+                    from app.services.notifications import create_return_match_notifications
+                    await db.run_sync(create_return_match_notifications)
             except Exception:
                 logging.getLogger("tamp.engagements").exception(
                     "Engagement expiry worker failed"

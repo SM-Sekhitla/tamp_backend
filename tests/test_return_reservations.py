@@ -440,3 +440,29 @@ def test_timing_review_recovers_using_actual_completion_into_same_late_waybill(c
         assert len(list(db.scalars(select(MODELS["matches"])))) == 2
         assert "PICKUP_WINDOW_PASSED" in reservation_row.data["notificationDeliveries"]
     db_call(verify)
+
+
+def test_new_return_match_notifications_are_private_and_not_repeated(client, accounts):
+    from app.services.notifications import create_return_match_notifications
+    seed(accounts)
+    def verify(db):
+        previous_org = db.info.get("active_organisation_id")
+        assert create_return_match_notifications(db) > 0
+        alerts = [n for n in db.scalars(select(MODELS["notifications"]))
+                  if n.data.get("subjectType") == "RETURN_MATCH"]
+        assert alerts
+        assert all(n.owner_id == accounts["carrier"]["id"] for n in alerts)
+        assert all(n.data["subjectId"] == "LD-return" for n in alerts)
+        assert all(n.data["unread"] for n in alerts)
+        alerts[0].data = {**alerts[0].data, "unread": False}
+        db.flush()
+        assert create_return_match_notifications(db) == 0
+        assert db.info.get("active_organisation_id") == previous_org
+        again = [n for n in db.scalars(select(MODELS["notifications"]))
+                 if n.data.get("subjectType") == "RETURN_MATCH"]
+        assert len(again) == len(alerts)
+        # A changing projection must not produce another alert for this match.
+        parent = needed(db, "trips", "TP-parent")
+        put(db, "trips", {**parent.data, "etaAt": (now() + timedelta(hours=13)).isoformat()})
+        assert create_return_match_notifications(db) == 0
+    db_call(verify)

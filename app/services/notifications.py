@@ -227,3 +227,46 @@ def create_driver_document_expiry_notifications(db, *, today: date | None = None
 
 def create_compliance_expiry_notifications(db, *, today: date | None = None) -> int:
     return create_licence_expiry_notifications(db, today=today) + create_driver_document_expiry_notifications(db, today=today)
+
+
+def create_return_match_notifications(db):
+    """One private inbox alert per truck/current-trip/return-load combination.
+
+    Score and ETA refreshes never create another alert for the same opportunity.
+    Runs independently of whether the transporter has Engagements open.
+    """
+    import hashlib
+
+    from app.core.security import now
+    from app.db.models import PlatformSetting
+    from app.services.domain import lock_domain
+    from app.services.return_loads import list_recommendations
+
+    lock_domain(db)
+    trucks = MODELS["trucks"]
+    organisations = list(db.scalars(select(trucks.organisation_id).where(
+        trucks.organisation_id.is_not(None)).distinct()))
+    previous_org = db.info.get("active_organisation_id")
+    delivered = 0
+    try:
+        for organisation_id in organisations:
+            db.info["active_organisation_id"] = organisation_id
+            for item in list_recommendations(db, None)["items"]:
+                fingerprint = hashlib.sha256(
+                    f"{organisation_id}:{item['truckId']}:{item['tripId']}:{item['loadId']}".encode()
+                ).hexdigest()
+                key = f"return-match:{fingerprint}"
+                if db.get(PlatformSetting, key):
+                    continue
+                recipients = notify_organisation(db, organisation_id,
+                    title="Return-load match available",
+                    detail=f"{item['registration']} · {item['origin']['label']} → {item['destination']['label']}. Review this next-job opportunity in Engagements → Return loads.",
+                    subject_type="RETURN_MATCH", subject_id=item["loadId"],
+                    role_ids={"ROLE-TRANSPORTER", "ROLE-DISPATCHER"})
+                if recipients:
+                    db.add(PlatformSetting(key=key, value={"notified": True}, updated_at=now()))
+                    db.flush()
+                    delivered += recipients
+    finally:
+        db.info["active_organisation_id"] = previous_org
+    return delivered
