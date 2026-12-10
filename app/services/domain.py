@@ -610,6 +610,10 @@ def sync(db, party, delta):
                 require(not old or old.get("tripId") == data["tripId"])
                 if k == "ratings":
                     require(not old, "Ratings cannot be rewritten", 409)
+                    require(type(data.get("stars")) is int and 1 <= data["stars"] <= 5, "Choose a rating from 1 to 5", 422)
+                    require(not any(row.data.get("tripId") == trip["id"] and row.data.get("raterId") == party.id
+                                    for row in rows(db, "ratings")),
+                            "You have already rated this job", 409)
                     require(
                         trip["status"] in ["DELIVERED", "COMPLETED"],
                         "Rate completed deliveries",
