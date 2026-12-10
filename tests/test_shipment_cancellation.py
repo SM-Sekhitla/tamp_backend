@@ -1,3 +1,4 @@
+import pytest
 from app.services.records import needed, rows
 from .conftest import db_call, login, result, rpc
 from .test_workflow import fixtures, sync
@@ -78,3 +79,21 @@ def test_completed_shipment_cannot_be_cancelled(client, accounts):
     db_call(complete)
     assert cancel(client, load).status_code == 409
     assert db_call(lambda db: needed(db, 'trips', trip_id).data['status']) == 'SCHEDULED'
+
+
+@pytest.mark.parametrize("dispatch_status", ["OFFERED", "ACCEPTED"])
+@pytest.mark.parametrize("actor", ["owner", "carrier"])
+def test_allocation_cancel_closes_driver_offer(client, accounts, dispatch_status, actor):
+    from app.services.records import put
+    load, truck, match, trip_id = confirmed(client, accounts)
+    def assignment(db):
+        put(db, "dispatches", {"id": "DP-cancel-offer", "tripId": trip_id,
+            "loadId": load["id"], "truckId": truck["id"], "status": dispatch_status,
+            "driverId": accounts["driver"]["id"], "offeredAt": "2026-12-09T08:00:00Z",
+            "timeline": []}, accounts["carrier"]["id"])
+    db_call(assignment)
+    login(client, actor)
+    result(cancel(client, load, truckId=truck["id"]))
+    assert db_call(lambda db: needed(db, "dispatches", "DP-cancel-offer").data["status"]) == "CANCELLED"
+    login(client, "driver")
+    assert rpc(client, "dispatch.action", {"tripId": trip_id, "action": "ACCEPT"}, True).status_code == 409

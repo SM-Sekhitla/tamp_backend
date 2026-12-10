@@ -271,6 +271,23 @@ def notify(db, party_id, subject, title):
     )
 
 
+def cancel_trip_dispatches(db, trip_id, party, reason):
+    """An offer cannot survive cancellation of the job it belongs to."""
+    drivers = set()
+    for row in rows(db, "dispatches"):
+        assignment = row.data
+        if assignment["tripId"] != trip_id or assignment["status"] not in {"OFFERED", "ACCEPTED"}:
+            continue
+        require_transition("dispatch", assignment["status"], "CANCELLED")
+        put(db, "dispatches", {**assignment, "status": "CANCELLED",
+            "cancelledAt": iso(), "respondedAt": iso(), "cancelledById": party.id,
+            "timeline": [*assignment.get("timeline", []), {"status": "CANCELLED", "at": iso(),
+                         "byUserId": party.id, "reason": reason}]})
+        if assignment.get("driverId"):
+            drivers.add(assignment["driverId"])
+    return drivers
+
+
 def cancel_shipment(db, party, load, reason):
     """Owner cancellation closes the shipment even after its last truck withdrew."""
     require(load["ownerId"] in organisation_user_ids(db, party), "Only the shipment owner may cancel the whole shipment", 403)
@@ -714,6 +731,7 @@ def handle(action, data, db, request, response, party):
                     ],
                 },
             )
+            counterpart_ids.update(cancel_trip_dispatches(db, trip["id"], party, description))
             put(
                 db,
                 "matches",

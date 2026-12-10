@@ -487,7 +487,10 @@ async def route(data):
     if not legs:
         return _estimated_route(data)
     coordinates = []
+    maneuvers = []
     for leg in legs:
+        offset = max(0, len(coordinates) - 1)
+        points = []
         shape = leg.get("shape")
         if isinstance(shape, dict) and shape.get("type") == "LineString":
             points = shape.get("coordinates", [])
@@ -495,6 +498,13 @@ async def route(data):
         elif isinstance(shape, str):
             points = _decode_polyline6(shape)
             coordinates.extend(points[1:] if coordinates else points)
+        for maneuver in leg.get("maneuvers", []):
+            instruction = maneuver.get("verbal_pre_transition_instruction") or maneuver.get("instruction")
+            begin = maneuver.get("begin_shape_index")
+            end = maneuver.get("end_shape_index")
+            if instruction and isinstance(begin, int) and isinstance(end, int) and 0 <= begin <= end < len(points):
+                maneuvers.append({"instruction": instruction, "beginShapeIndex": offset + begin,
+                                  "endShapeIndex": offset + end, "type": maneuver.get("type", 0)})
     if len(coordinates) < 2:
         return _estimated_route(data)
     summary = trip.get("summary", {})
@@ -503,6 +513,7 @@ async def route(data):
         "durationMin": round(float(summary.get("time", 0)) / 60),
         "geometry": {"type": "LineString", "coordinates": coordinates},
         "provider": "valhalla",
+        "maneuvers": maneuvers,
     }
     token, expires_at = _route_token(route_result, data.origin, data.destination, data.waypoints)
     return {**route_result, "routeToken": token, "expiresAt": expires_at}
