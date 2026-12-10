@@ -1,3 +1,4 @@
+from typing import Annotated
 from typing import Literal
 import asyncio
 import inspect
@@ -913,12 +914,21 @@ async def shared_load_recommendations(request: Request, max_extra_km: float = 30
     return await db.run_sync(read)
 
 
-class SharedProposalInput(BaseModel):
+class SharedPlanInput(BaseModel):
     model_config = {'extra':'forbid'}
     recommendationId: str = Field(min_length=1,max_length=250)
     reviewHash: str = Field(pattern=r'^[a-f0-9]{64}$')
     maxExtraKm: float = Field(default=30,ge=0,le=150,allow_inf_nan=False)
     maxExtraMinutes: int = Field(default=60,ge=0,le=240)
+
+
+class SharedRoadReviewInput(SharedPlanInput):
+    routeTokens: list[Annotated[str, Field(min_length=1,max_length=500000)]] = Field(min_length=4,max_length=4)
+    directRouteTokens: list[Annotated[str, Field(min_length=1,max_length=500000)]] = Field(min_length=2,max_length=2)
+
+
+class SharedProposalInput(SharedPlanInput):
+    validationToken: str = Field(min_length=1,max_length=4000000)
     rates: dict[str,float] = Field(min_length=2,max_length=2)
     agreed: bool
 
@@ -929,6 +939,13 @@ class SharedResponseInput(BaseModel):
     termsHash: str = Field(pattern=r'^[a-f0-9]{64}$')
     agreed: bool = False
     reason: str | None = Field(default=None,max_length=1000)
+
+
+@router.post('/api/v1/shared-loads/validate', tags=['matching'])
+async def shared_road_review(payload: SharedRoadReviewInput, request: Request, db: AsyncSession = Depends(get_session)):
+    # Read-only proof: no agreement, hold or notification is created.
+    from app.services.shared_road_plan import validate
+    return await db.run_sync(lambda sync: validate(sync, return_reservation_actor(sync,request,write=True), payload))
 
 
 @router.get('/api/v1/shared-loads/agreements', tags=['matching'])

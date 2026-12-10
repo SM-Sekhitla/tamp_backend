@@ -1,9 +1,9 @@
-"""Shared planning agreements. Atomic final hold; operational dispatch is a later phase."""
+"""Shared planning agreements. Road-reviewed terms and atomic final capacity holds."""
 from datetime import timedelta
 from sqlalchemy import select, or_
 from app.core.errors import require
 from app.core.security import iso, new_id, now
-from app.db.models import SharedLoadAgreement, ReturnLoadReservation, MODELS
+from app.db.models import SharedLoadAgreement, ReturnLoadReservation
 from app.services.domain import lock_domain, audit
 from app.services.records import needed, put
 from app.services.shared_loads import list_recommendations, fingerprint
@@ -25,6 +25,11 @@ def render(db, row):
         'expiresAt':data['expiresAt'], 'isTransporter':carrier, 'shipments':shipments,
         'truck':data['plan']['truck'], 'stops':stops, 'distanceKm':data['plan']['distanceKm'],
         'extraKm':data['plan']['extraKm'],'extraMinutes':data['plan']['extraMinutes'],
+        'roadValidated':data['plan'].get('roadValidated',False),
+        'validatedAt':data['plan'].get('validatedAt'),
+        'durationMinutes':data['plan'].get('durationMinutes'),
+        'completionAt':data['plan'].get('completionAt'),
+        **({'routes':data['plan'].get('routes',[])} if carrier else {}),
         'approvedCount':len(data['approvals']), 'requiredApprovals':len(set([row.first_owner_id,row.second_owner_id])),
         'approvedByMyCompany':org in data['approvals'], 'history':data['history']}
 
@@ -45,9 +50,12 @@ def propose(db,party,payload):
     lock_domain(db)
     org = db.info['active_organisation_id']
     require(party.data['role']=='TRANSPORTER','Only the transporter can propose this plan',403)
+    from app.services.shared_road_plan import read_review, schedule, unchanged
+    reviewed = read_review(payload.validationToken,org,payload.reviewHash,payload.recommendationId,
+                           payload.maxExtraKm,payload.maxExtraMinutes)
     # Idempotent retry of the exact same reviewed proposal, including prices.
     for row in db.scalars(select(SharedLoadAgreement).where(SharedLoadAgreement.supplier_id==org,SharedLoadAgreement.status.in_(['PENDING','AGREED']))):
-        if row.data['reviewHash']==payload.reviewHash and row.data['rates']==payload.rates:
+        if row.data['reviewHash']==payload.reviewHash and row.data['rates']==payload.rates and row.data['plan']==reviewed:
             return render(db,row)
     candidates = list_recommendations(db,party,payload.maxExtraKm,payload.maxExtraMinutes)['items']
     plan = next((item for item in candidates if item['id']==payload.recommendationId and item['reviewHash']==payload.reviewHash),None)
@@ -56,6 +64,10 @@ def propose(db,party,payload):
     require(set(payload.rates)=={load.id for load in loads},'Provide a separate price for each shipment',422)
     require(all(load.organisation_id and load.organisation_id!=org for load in loads),'Shipments must belong to customer organisations',409)
     truck = needed(db,'trucks',plan['truck']['id'])
+    fresh=schedule(reviewed,truck.data,[load.data for load in loads],reviewed['routes'],
+                   reviewed['directRoutes'],now(),payload.maxExtraKm,payload.maxExtraMinutes)
+    unchanged(reviewed,fresh)
+    plan=reviewed
     # One active proposal per truck prevents multiple confusing customer requests.
     require(not db.scalar(select(SharedLoadAgreement.id).where(SharedLoadAgreement.truck_id==truck.id,SharedLoadAgreement.status.in_(['PENDING','AGREED']))),'This truck already has a shared agreement. Cancel it before proposing another.',409)
     ident=new_id('SA'); created=iso()
@@ -112,13 +124,20 @@ def respond(db,party,ident,payload):
     require(fingerprint(truck.data,[load.data for load in loads],data['maxExtraKm'],data['maxExtraMinutes'])==data['fingerprint'],
         'Vehicle or shipment details changed. Cancel this proposal and request fresh terms.',409)
     # Revalidate live safeguards/availability under the shared commercial lock.
-    from app.services.shared_loads import plan_pair
-    from app.services.matching import matching_config,score
+    from app.services.shared_loads import pair_eligible
+    from app.services.matching import matching_config
     config=matching_config(db)
-    for load in loads:
-        result=score(load.data,truck.data,needed_party(db,truck.data['transporterId']),needed_party(db,load.data['ownerId']),config)
-        require(result['passed'] and result['score']>=config['minimumScore'],'Vehicle or shipment eligibility changed',409)
-    require(plan_pair(loads[0].data,loads[1].data,truck.data,now(),data['maxExtraKm'],data['maxExtraMinutes']) is not None,'Schedule no longer fits; request fresh terms',409)
+    owners={load.data['ownerId']: needed_party(db,load.data['ownerId']) for load in loads}
+    require(pair_eligible(loads[0].data,loads[1].data,truck.data,
+        needed_party(db,truck.data['transporterId']),owners,config),
+        'Vehicle or shipment eligibility changed',409)
+    if data['plan'].get('roadValidated'):
+        from app.services.shared_road_plan import schedule, unchanged
+        fresh=schedule(data['plan'],truck.data,[load.data for load in loads],data['plan']['routes'],
+                       data['plan']['directRoutes'],now(),data['maxExtraKm'],data['maxExtraMinutes'])
+        unchanged(data['plan'],fresh)
+    else:
+        require(False,'This older proposal needs road validation. Cancel it and request fresh customer approvals.',409)
     approvals={**data['approvals'],org:{'at':iso(),'userId':party.id}}
     data['approvals']=approvals
     data['history']=[*data['history'],{'event':'CUSTOMER_APPROVED','at':iso()}]

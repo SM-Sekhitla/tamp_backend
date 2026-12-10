@@ -1,14 +1,12 @@
 """One driver journey; per-shipment proofs and close-out, never legacy synthetic loads."""
-from datetime import timedelta
 from sqlalchemy import select
 from app.core.errors import require
 from app.core.security import now, iso, new_id
 from app.db.models import SharedJourney, SharedLoadAgreement, OrganisationMembership, Party, MODELS
 from app.services.domain import lock_domain, audit
 from app.services.records import needed, put
-from app.services.matching import distance, dt, score, matching_config
+from app.services.matching import distance, matching_config
 from app.services.shared_loads import fingerprint
-from app.services.maps import verify_route_token
 from app.services.notifications import notify_user
 
 ACTIVE={'NEEDS_DRIVER','OFFERED','READY','IN_PROGRESS','DECLINED'}
@@ -76,30 +74,25 @@ def activate(db,party,ident,payload):
     require(fingerprint(comparable_truck,comparable_loads,agreement.data['maxExtraKm'],agreement.data['maxExtraMinutes'])==agreement.data['fingerprint'],'Details changed after approval; cancel and request fresh terms',409)
     config=matching_config(db)
     operator=db.get(Party,truck.data['transporterId'])
-    for load in loads:
-        owner=db.get(Party,load.data['ownerId'])
-        result=score({**load.data,'status':'POSTED'},comparable_truck,operator.data if operator else {},owner.data if owner else {},config)
-        require(result['passed'] and result['score']>=config['minimumScore'],'Compliance or eligibility changed',409)
-    planned=agreement.data['plan']['stops']
+    from app.services.shared_loads import pair_eligible
+    owners={load.data['ownerId']: (db.get(Party,load.data['ownerId']).data
+        if db.get(Party,load.data['ownerId']) else {}) for load in loads}
+    require(pair_eligible(comparable_loads[0],comparable_loads[1],comparable_truck,
+        operator.data if operator else {},owners,config),'Compliance or eligibility changed',409)
+    from app.services.shared_road_plan import verified_leg, schedule, unchanged
+    plan=agreement.data['plan']
+    require(plan.get('roadValidated'),'This older agreement needs a fresh road-reviewed proposal and customer approvals',409)
+    planned=plan['stops']
     require(len(payload.routeTokens)==len(planned),'Validate every route leg',422)
-    place=truck.data['currentLocation']; clock=max(now(),dt(truck.data['availableFrom'])); routes=[]; stops=[]
-    by_id={load.id:load.data for load in loads}
-    for index,stop in enumerate(planned):
-        token=verify_route_token(payload.routeTokens[index])
-        near=lambda a,b: abs(a['lat']-b['lat'])<0.000001 and abs(a['lng']-b['lng'])<0.000001
-        require(near(token['origin'],place) and near(token['destination'],stop['place']) and not token.get('waypoints'),'Road route does not match the agreed stop order',409)
-        route=token['route']
-        require((route.get('provider') in ('valhalla','tomtom') or (near(place,stop['place']) and route.get('distanceKm')==0)) and route.get('durationMin',-1)>=0 and route.get('distanceKm',-1)>=0,'A verified road route is required; estimated routes cannot activate shared work',409)
-        clock+=timedelta(minutes=route['durationMin'])
-        load=by_id[stop['loadId']]
-        if stop['kind']=='PICKUP': clock=max(clock,dt(load['pickupWindow']['from']))
-        deadline=dt(load['pickupWindow']['to'] if stop['kind']=='PICKUP' else load['deliveryBy'])
-        require(clock<=deadline and clock<=dt(stop['arrivalAt'])+timedelta(minutes=1),'The road route changes the agreed timing; request fresh terms',409)
-        stops.append({**stop,'arrivalAt':clock.isoformat(),'status':'PENDING'})
-        routes.append(route);clock+=timedelta(minutes=15);place=stop['place']
-    require(truck.data.get('alwaysAvailable') or clock<=dt(truck.data['availableTo']),'Road route exceeds vehicle availability',409)
-    # Do not silently extend the customer's approved detour beyond the planning cap.
-    require(sum(route['distanceKm'] for route in routes)<=agreement.data['plan']['distanceKm']+1,'Road distance exceeds the reviewed plan; request fresh terms',409)
+    origin=truck.data['currentLocation']
+    routes=[]
+    for stop,token in zip(planned,payload.routeTokens):
+        routes.append(verified_leg(token,origin,stop['place']))
+        origin=stop['place']
+    fresh=schedule(plan,truck.data,[load.data for load in loads],routes,plan['directRoutes'],
+                   now(),agreement.data['maxExtraKm'],agreement.data['maxExtraMinutes'])
+    unchanged(plan,fresh)
+    stops=[{**stop,'status':'PENDING'} for stop in fresh['stops']]
     value={'truck':agreement.data['plan']['truck'],'stops':stops,'routes':routes,'revision':0,'nextStop':0,'driverName':None,
         'allocations':[{'loadId':load.id,'status':'SCHEDULED','progressPct':0,'pickupProof':None,'deliveryProof':None,'waybillNumber':new_id('SW')} for load in loads],
         'events':[{'event':'CREATED','at':iso()}],'createdAt':iso(),'progressPct':0,'reason':None}

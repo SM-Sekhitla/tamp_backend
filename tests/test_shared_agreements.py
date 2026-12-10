@@ -18,7 +18,11 @@ def setup(client,accounts):
     db_call(other_owner)
     login(client,'carrier')
     item=client.get('/api/v1/shared-loads').json()['items'][0]
-    payload={'recommendationId':item['id'],'reviewHash':item['reviewHash'],'rates':{'LD-shared-0':1200,'LD-shared-1':900},'agreed':True}
+    from .test_shared_road_review import proofs
+    review=client.post('/api/v1/shared-loads/validate',json={
+        'recommendationId':item['id'],'reviewHash':item['reviewHash'],**proofs(item)})
+    assert review.status_code==200,review.text
+    payload={'validationToken':review.json()['validationToken'],'recommendationId':item['id'],'reviewHash':item['reviewHash'],'rates':{'LD-shared-0':1200,'LD-shared-1':900},'agreed':True}
     response=client.post('/api/v1/shared-loads/agreements',json=payload)
     assert response.status_code==200,response.text
     return response.json(),payload
