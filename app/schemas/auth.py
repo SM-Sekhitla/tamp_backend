@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
 
 class Input(BaseModel):
@@ -67,13 +67,36 @@ class Register(Login):
     password: str = Field(min_length=8, max_length=128)
     code: str = Field(pattern=r"^\d{6}$")
     userType: Literal["CARGO_OWNER", "CARRIER", "BROKER", "DRIVER"]
-    firstName: str = Field(min_length=1, max_length=100)
-    lastName: str = Field(min_length=1, max_length=100)
-    phone: str = Field(min_length=1, max_length=40)
-    province: str = Field(min_length=1, max_length=30)
+    transporterType: Literal["Individual", "Company", "Asset hire"] | None = None
+    firstName: str = Field(default="", max_length=100)
+    lastName: str = Field(default="", max_length=100)
+    phone: str = Field(default="", max_length=40)
+    province: str = Field(default="", max_length=30)
     business: Business | None = None
     driver: Driver | None = None
     documents: list[str] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def validate_signup(self):
+        if self.transporterType:
+            if self.userType != "CARRIER" or self.driver or self.documents:
+                raise ValueError("Choose a transporter type only for express carrier registration")
+            if self.transporterType == "Individual":
+                if self.business:
+                    raise ValueError("Individual registration does not require company details")
+            else:
+                business = self.business
+                if not business or not all(value.strip() for value in (
+                    business.companyName, business.registrationNumber, business.businessType
+                )):
+                    raise ValueError("Company name, registration number and business type are required")
+                business.companyName = business.companyName.strip()
+                business.registrationNumber = business.registrationNumber.strip()
+                business.businessType = business.businessType.strip()
+                business.assetHireOnly = self.transporterType == "Asset hire"
+        elif not all((self.firstName, self.lastName, self.phone, self.province)):
+            raise ValueError("Name, mobile number and province are required")
+        return self
 
 
 class RegistrationDocument(Input):

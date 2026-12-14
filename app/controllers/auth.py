@@ -281,6 +281,16 @@ def handle(action, data, db, request, response, party):
             from app.services.storage import own_upload
 
             own_upload(db, party, d["avatarUrl"], "AVATAR")
+        if party.data.get("transporterType") and d.get("companyName") and not party.data.get("companyName"):
+            from app.db.models import Organisation
+            from app.services.rbac import primary_organisation_id
+
+            org = db.get(Organisation, primary_organisation_id(db, party))
+            if org and org.data.get("createdByUserId") == party.id and org.name == "New transporter":
+                org.name = d["companyName"]
+            party.onboarding = {**party.onboarding, "business": {
+                **party.onboarding["business"], "companyName": d["companyName"],
+            }}
         party.data = {**party.data, **d}
         return party_payload(party, db)
     raise AssertionError(action)

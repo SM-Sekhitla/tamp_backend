@@ -1,8 +1,8 @@
+from datetime import timedelta
+
 from app.api.deps import is_admin, role
 from app.controllers.auth import create_party, find_email, set_session
 from app.core.errors import require
-from datetime import timedelta
-
 from app.core.security import iso, new_id, now
 from app.db.models import User
 from app.services.email import consume_code
@@ -72,16 +72,26 @@ def handle(action, data, db, request, response, party):
         require(find_email(db, email) is None, "Email unavailable", 409)
         consume_code(db, "register:" + email, d["code"])
         name = (d["firstName"] + " " + d["lastName"]).strip()
+        kind = d.get("transporterType")
+        if kind:
+            name = ""
+        if kind == "Individual":
+            d["business"] = {
+                "businessType": kind, "companyName": "", "assetHireOnly": kind == "Asset hire",
+                "registrationNumber": "", "address": "", "contactDetails": "", "vat": "",
+            }
         user = create_party(
             db,
             email,
             d["password"],
             role_for(d["userType"], d.get("driver")),
             name,
-            (d.get("business") or {}).get("companyName") or name,
+            "New transporter" if kind == "Individual" else (d.get("business") or {}).get("companyName") or name,
             onboardingUserType=d["userType"],
         )
         user.data = {**user.data, "phone": d["phone"], "province": d["province"]}
+        if kind:
+            user.data = {**user.data, "transporterType": kind, "companyName": d["business"]["companyName"], "phone": "", "province": ""}
         owner_operator = (
             d["userType"] == "DRIVER"
             and (d.get("driver") or {}).get("workType") == "OWNER"
@@ -121,6 +131,17 @@ def handle(action, data, db, request, response, party):
         require(user is not None, "User not found", 404)
         if d["status"] == "VERIFIED":
             submitted_documents = (user.onboarding or {}).get("documents", [])
+            kind = user.data.get("transporterType")
+            if kind:
+                require(all((user.data.get(key) or "").strip() for key in
+                            ("contactName", "companyName", "phone", "province")),
+                        "Complete the transporter profile before approval", 409)
+                required = {"Proof of address", "Bank confirmation"}
+                required.update({"Identity document"} if kind == "Individual" else {"CIPC registration", "Tax clearance"})
+                if kind != "Asset hire":
+                    required.update({"Operating licence", "Roadworthy certificate", "Insurance certificate"})
+                require(required <= {doc.get("label") for doc in submitted_documents if isinstance(doc, dict)},
+                        "Upload all required transporter documents before approval", 409)
             if submitted_documents:
                 require(
                     all(
