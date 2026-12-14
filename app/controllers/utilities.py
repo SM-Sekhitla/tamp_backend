@@ -80,6 +80,7 @@ def handle(procedure, data, db, request, response, party):
             scored = matching.score(ld, truck, public, owner.data, config)
             scored["truck"] = {**truck, "registration": "•••" + truck["registration"][-3:]}
             scored["truck"].pop("documents", None)
+            scored["truck"].pop("market", None)
             result.append(scored)
         fleet = matching.fleet_recommendations(
             result,

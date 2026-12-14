@@ -223,14 +223,43 @@ class DocumentReview(Input):
     reviewedBy: str | None = Field(default=None, max_length=100)
 
 
+LocalBody = Literal["BAKKIE", "PANEL_VAN", "MINI_TRUCK"]
+
+
+class MarketSettings(Input):
+    mode: Literal["OFF", "MARKET", "BOTH"]
+    serviceRadiusKm: int = Field(ge=1, le=500)
+    minimumCharge: float = Field(ge=0, le=1000000)
+    ratePerKm: float = Field(ge=0, le=1000000)
+    helpers: int = Field(ge=0, le=20)
+    loadingAssistance: bool
+    covered: bool
+    immediate: bool
+    scheduled: bool
+    selfDrive: bool
+    category: Literal["BAKKIE", "PANEL_VAN", "MINI_TRUCK", "MEDIUM_TRUCK", "HEAVY_TRUCK"]
+
+    @model_validator(mode="after")
+    def check_market(self):
+        if self.mode != "OFF":
+            if not (self.immediate or self.scheduled):
+                raise ValueError("Choose immediate or scheduled work")
+            if not (self.minimumCharge or self.ratePerKm):
+                raise ValueError("Set a minimum charge or kilometre rate")
+        if self.helpers and not self.loadingAssistance:
+            raise ValueError("Helpers require loading assistance")
+        return self
+
+
 class Truck(Input):
+    market: MarketSettings | None = None
     allowLoadSharing: bool = False
     id: str = Field(min_length=1, max_length=80)
     transporterId: str
     driverId: str | None = None
     vehicleId: str | None = Field(default=None, max_length=80)
     registration: str = Field(min_length=1, max_length=40)
-    bodyType: Body
+    bodyType: Body | LocalBody
     payloadCapacityKg: float = Field(gt=0, le=200000, allow_inf_nan=False)
     volumeCapacityM3: float | None = Field(default=None, gt=0)
     transportDimensions: TransportDimensions | None = None
@@ -258,6 +287,13 @@ class Truck(Input):
 
     @model_validator(mode="after")
     def dates(self):
+        if self.bodyType in ("BAKKIE", "PANEL_VAN", "MINI_TRUCK"):
+            if not self.market or self.market.category != self.bodyType or self.market.mode == "BOTH":
+                raise ValueError("Local vehicles require matching Market settings")
+        elif self.market and self.market.category not in ("MEDIUM_TRUCK", "HEAVY_TRUCK"):
+            raise ValueError("Select a medium or heavy truck category")
+        if self.allowLoadSharing and self.market and self.market.mode == "MARKET":
+            raise ValueError("Shared freight requires freight participation")
         if self.allowLoadSharing and (self.volumeCapacityM3 is None or self.volumeCapacityM3 <= 0):
             raise ValueError("Enter cargo volume capacity before allowing shared loads")
         if (

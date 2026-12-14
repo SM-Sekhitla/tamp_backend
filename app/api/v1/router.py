@@ -27,6 +27,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import current_party, is_admin
+from app.services import market_matching
+from app.api.v1.market import router as market_router
 from app.api.v1.procedures import REGISTRY, dispatch
 from app.core.config import settings
 from app.core.errors import AppError, require, validation_message
@@ -37,6 +39,7 @@ from app.services.records import needed, rows
 from app.services.storage import store
 
 router = APIRouter()
+router.include_router(market_router)
 logger = logging.getLogger("tamp.api")
 
 
@@ -162,6 +165,27 @@ async def set_user_permission(user_id: str, permission_code: str, payload: Permi
     result = await db.run_sync(update)
     await db.commit()
     return result
+
+
+@router.get("/api/v1/admin/market-matching-config", tags=["admin"])
+async def get_market_rules(request: Request, db: AsyncSession = Depends(get_session)):
+    await db.run_sync(_system_super_user, request)
+    return await db.run_sync(market_matching.rules_for)
+
+
+@router.put("/api/v1/admin/market-matching-config", tags=["admin"])
+async def set_market_rules(payload: market_matching.MarketRules, request: Request, db: AsyncSession = Depends(get_session)):
+    from app.core.security import now
+    from app.db.models import PlatformSetting
+    from app.services.domain import audit
+
+    party = await db.run_sync(_system_super_user, request)
+    await db.merge(PlatformSetting(key=market_matching.KEY, value=payload.model_dump(),
+                                   updated_at=now(), updated_by=party.id))
+    await db.run_sync(audit, party, "MARKET_MATCHING_CONFIGURATION_CHANGED", "PLATFORM_SETTING",
+                      market_matching.KEY, "Local transport ranking rules updated")
+    await db.commit()
+    return payload
 
 
 @router.get("/api/v1/admin/matching-config", tags=["admin"])

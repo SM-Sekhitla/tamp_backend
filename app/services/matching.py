@@ -119,6 +119,7 @@ def score(load, truck, operator, owner, config=None):
     # state and must be approved before matching.
     vehicle_verified = truck.get("vehicleVerification") in (None, "VERIFIED")
     tests = [
+        ("R-FREIGHT", "Available for freight", (truck.get("market") or {}).get("mode") != "MARKET"),
         ("R-CAPACITY", "Payload capacity", truck["payloadCapacityKg"] >= load["weightKg"]),
         ("R-BODY", "Compatible equipment", truck["bodyType"] in BODIES[load["cargoType"]] and truck["bodyType"] in load.get("requiredBodyTypes", BODIES[load["cargoType"]])),
         ("R-WINDOW", "Availability overlaps pickup", end >= start),

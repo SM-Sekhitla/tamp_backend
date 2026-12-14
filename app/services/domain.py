@@ -194,7 +194,9 @@ def snapshot(db, party):
             for d in all_rows["trucks"]
             if d["transporterId"] in organisation_users
             or d.get("driverId") == pid
-            or (party.data["role"] == "FREIGHT_OWNER" and d["status"] == "AVAILABLE")
+            or (party.data["role"] == "FREIGHT_OWNER" and d["status"] == "AVAILABLE"
+                and (d.get("market") or {}).get("mode") != "MARKET"
+                and d["bodyType"] not in ("BAKKIE", "PANEL_VAN", "MINI_TRUCK"))
         }
         own_vehicle_ids = {
             d["id"] for d in all_rows["vehicles"] if d["ownerId"] in organisation_users
@@ -283,6 +285,9 @@ def snapshot(db, party):
         parties.append(d)
     for t in result["trucks"]:
         if t["id"] not in own_trucks:
+            if t.get("market"):
+                # Service preferences and rates belong to the fleet.
+                t.pop("market")
             t.pop("documents", None)
             t.pop("documentMetadata", None)
             if t["transporterId"] not in contacts:
@@ -425,6 +430,8 @@ def sync(db, party, delta):
                 from app.services.rbac import require_permission
 
                 require_permission(db, party, "trucks.manage")
+                if old and "market" in old and "market" not in data:
+                    data["market"] = old["market"]
                 transporter = db.get(Party, data["transporterId"])
                 owner_operator = bool(
                     transporter
