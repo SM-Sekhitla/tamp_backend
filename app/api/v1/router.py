@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import current_party, is_admin
 from app.services import market_matching
+from app.api.v1 import market_quotes
 from app.api.v1.market import router as market_router
 from app.api.v1.procedures import REGISTRY, dispatch
 from app.core.config import settings
@@ -40,6 +41,7 @@ from app.services.storage import store
 
 router = APIRouter()
 router.include_router(market_router)
+router.include_router(market_quotes.router)
 logger = logging.getLogger("tamp.api")
 
 

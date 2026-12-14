@@ -441,6 +441,12 @@ def sync(db, party, delta):
                         == "OWNER"
                     )
                 )
+                if (data.get("market") or {}).get("mode") in ("MARKET", "BOTH"):
+                    from app.services.market_matching import individual_driver, local_vehicle
+
+                    require(transporter and party.id == transporter.id and individual_driver(transporter.data),
+                            "Only individual drivers can list their own vehicles on Market")
+                    require(local_vehicle(data), "Market requires a self-driven vehicle with a payload up to 8,000 kg", 400)
                 if owner_operator:
                     existing_owner_trucks = [
                         item.data

@@ -1,4 +1,5 @@
 """Public, read-only local transport discovery. No reservation or identity required."""
+
 from datetime import datetime, timedelta
 from math import ceil
 from typing import Literal
@@ -9,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import require
-from app.core.security import now
+from app.core.security import now, token_hash
 from app.db.models import MODELS, User
 from app.db.session import get_session
 from app.schemas.auth import Input
@@ -23,7 +24,7 @@ router = APIRouter()
 class MarketSearch(Input):
     origin: Coordinates
     destination: Coordinates
-    category: Literal["ANY", "BAKKIE", "PANEL_VAN", "MINI_TRUCK", "MEDIUM_TRUCK", "HEAVY_TRUCK"]
+    category: Literal["ANY", "BAKKIE", "PANEL_VAN", "MINI_TRUCK", "MEDIUM_TRUCK"]
     pickup: datetime | None = None
     weightKg: float | None = Field(default=None, gt=0, le=200000)
     volumeM3: float | None = Field(default=None, gt=0, le=10000)
@@ -39,7 +40,7 @@ class MarketSearch(Input):
         return self
 
 
-def options(db, search, start, end, route_km, requested_at):
+def options(db, search, start, end, route_km, requested_at, private=False):
     rules = market_matching.rules_for(db)
     truck, vehicle = MODELS["trucks"], MODELS["vehicles"]
     inventory = (
@@ -55,8 +56,13 @@ def options(db, search, start, end, route_km, requested_at):
         )
     )
     results = []
+    groups = {}
     for posting, asset, operator in db.execute(inventory):
         settings = posting["market"]
+        if not market_matching.individual_driver(operator) or not market_matching.local_vehicle(
+            posting
+        ):
+            continue
         if operator.get("suspended") or asset.get("category") == "PASSENGER":
             continue
         if search.category not in ("ANY", settings["category"]):
@@ -92,32 +98,53 @@ def options(db, search, start, end, route_km, requested_at):
             continue
         if not posting.get("licenceNumber") or len(posting.get("documents", [])) < 3:
             continue
-        if (posting.get("licenceExpiry") or "")[:10] < (finish.astimezone(requested_at.tzinfo) + timedelta(hours=2)).date().isoformat():
+        if (posting.get("licenceExpiry") or "")[:10] < (
+            finish.astimezone(requested_at.tzinfo) + timedelta(hours=2)
+        ).date().isoformat():
             continue
-        if any(r.get("reviewStatus") == "REJECTED" for r in posting.get("documentReviews", {}).values()):
+        if any(
+            r.get("reviewStatus") == "REJECTED" for r in posting.get("documentReviews", {}).values()
+        ):
             continue
         estimate = max(settings["minimumCharge"], route_km * settings["ratePerKm"])
         if estimate < 0.005:
             continue
         # Explicit public fields only. Never send exact locations or raw fleet records.
-        results.append({
-            "slack": slack,
-            "estimateZar": round(estimate, 2),
-            "rating": operator.get("ratingAvg"),
-            "category": settings["category"],
-            "provider": operator["companyName"] if operator.get("transporterType") != "Individual" else "Individual transporter",
-            "payloadKg": posting["payloadCapacityKg"],
-            "volumeM3": volume,
-            "pickupBandKm": band,
-            "covered": settings["covered"],
-            "assistance": settings["loadingAssistance"],
-            "helpers": settings["helpers"],
-        })
+        results.append(
+            {
+                "slack": slack,
+                "providerGroup": groups.setdefault(operator["id"], len(groups)),
+                "listing": token_hash(
+                    "market:" + posting["id"] + ":" + operator["id"] + ":" + str(round(estimate, 2))
+                ),
+                **(
+                    {
+                        "owner": operator["id"],
+                        "truck": posting["id"],
+                        "registration": posting.get("registration"),
+                    }
+                    if private
+                    else {}
+                ),
+                "estimateZar": round(estimate, 2),
+                "rating": operator.get("ratingAvg"),
+                "category": settings["category"],
+                "provider": f"Individual driver {groups[operator['id']] + 1}",
+                "payloadKg": posting["payloadCapacityKg"],
+                "volumeM3": volume,
+                "pickupBandKm": band,
+                "covered": settings["covered"],
+                "assistance": settings["loadingAssistance"],
+                "helpers": settings["helpers"],
+            }
+        )
     return market_matching.rank(results, rules, search)
 
 
 @router.post("/api/v1/market/search", tags=["market"])
-async def search_market(data: MarketSearch, response: Response, db: AsyncSession = Depends(get_session)):
+async def search_market(
+    data: MarketSearch, response: Response, db: AsyncSession = Depends(get_session)
+):
     response.headers["Cache-Control"] = "no-store"
     start = requested_at = now()
     if data.pickup:

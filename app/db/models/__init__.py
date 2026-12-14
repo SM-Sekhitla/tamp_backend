@@ -349,3 +349,12 @@ class FreightContract(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     data: Mapped[dict] = mapped_column(Json)
+
+
+class MarketRequest(Base):
+    __tablename__ = "market_requests"
+    id: Mapped[str] = mapped_column(String(80), primary_key=True)
+    email: Mapped[str] = mapped_column(String(254))
+    expires: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    data: Mapped[dict] = mapped_column(Json)
+    photos: Mapped[list] = mapped_column(Json, deferred=True)

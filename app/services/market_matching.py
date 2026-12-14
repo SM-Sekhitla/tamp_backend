@@ -1,4 +1,5 @@
 """Rank eligible local vehicles without exposing fleet coordinates."""
+
 from typing import Annotated
 
 from pydantic import Field, model_validator
@@ -30,8 +31,11 @@ class MarketRules(Input):
     minimumScore: Points
 
 
-DEFAULT = MarketRules(weights=Weights(proximity=30, suitability=25, timing=20, price=15, rating=10),
-                      maxPickupRadiusKm=500, minimumScore=0)
+DEFAULT = MarketRules(
+    weights=Weights(proximity=30, suitability=25, timing=20, price=15, rating=10),
+    maxPickupRadiusKm=500,
+    minimumScore=0,
+)
 
 
 def rules_for(db):
@@ -58,9 +62,34 @@ def rank(results, rules, search):
             "price": cheapest / item["estimateZar"],
             "rating": 0.5 if rating is None else rating / 5,
         }
-        parts = {key: round(weight * factors[key], 1) for key, weight in rules.weights.model_dump().items()}
+        parts = {
+            key: round(weight * factors[key], 1)
+            for key, weight in rules.weights.model_dump().items()
+        }
         score = round(sum(parts.values()), 1)
         if score >= rules.minimumScore:
             ranked.append(dict(item, score=score, breakdown=parts))
     ranked.sort(key=lambda v: (-v["score"], v["pickupBandKm"], v["estimateZar"], v["provider"]))
     return ranked[:20]
+
+
+def individual_driver(data):
+    kind = data.get("transporterType")
+    return data.get("role") == "TRANSPORTER" and (
+        kind == "Individual" or (not kind and data.get("ownerOperator") is True)
+    )
+
+
+def local_vehicle(posting):
+    market = posting.get("market") or {}
+    category = market.get("category")
+    body = posting.get("bodyType")
+    return (
+        market.get("selfDrive") is True
+        and posting.get("driverId") in (None, posting.get("transporterId"))
+        and 0 < posting.get("payloadCapacityKg", 0) <= 8000
+        and (
+            (category in ("BAKKIE", "PANEL_VAN", "MINI_TRUCK") and category == body)
+            or (category == "MEDIUM_TRUCK" and body not in ("BAKKIE", "PANEL_VAN", "MINI_TRUCK"))
+        )
+    )
