@@ -134,7 +134,7 @@ def handle(action, data, db, request, response, party):
             kind = user.data.get("transporterType")
             if kind:
                 require(all((user.data.get(key) or "").strip() for key in
-                            ("contactName", "companyName", "phone", "province")),
+                            ("contactName", "companyName", "province")),
                         "Complete the transporter profile before approval", 409)
                 required = {"Proof of address", "Bank confirmation"}
                 required.update({"Identity document"} if kind == "Individual" else {"CIPC registration", "Tax clearance"})

@@ -227,3 +227,26 @@ def test_bootstrap_local_email_is_login_only():
             phone="0821234567",
             province="GP",
         )
+
+
+def test_express_approval_without_phone_requires_documents(client, accounts, monkeypatch):
+    ident = accounts["carrier"]["id"]
+    monkeypatch.setattr("app.services.email.send_account_verified", lambda *_: None)
+
+    def prepare(db, approved):
+        user = db.get(Party, ident)
+        user.data = {**user.data, "transporterType": "Individual", "phone": "",
+                     "province": "GP", "verification": "PENDING"}
+        labels = ["Identity document", "Proof of address", "Bank confirmation",
+                  "Operating licence", "Roadworthy certificate", "Insurance certificate"]
+        user.onboarding = {"documents": [
+            {"label": label, "url": "/test/file", "reviewStatus": "APPROVED"}
+            for label in labels
+        ] if approved else []}
+
+    db_call(lambda db: prepare(db, False))
+    login(client, "admin")
+    payload = {"partyId": ident, "status": "VERIFIED"}
+    assert rpc(client, "parties.setVerification", payload, True).status_code == 409
+    db_call(lambda db: prepare(db, True))
+    result(rpc(client, "parties.setVerification", payload, True))
