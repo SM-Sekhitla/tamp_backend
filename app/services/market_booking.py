@@ -24,6 +24,7 @@ def visible(row, owner):
         for k, v in b.items()
         if k not in ("driver", "truck", "avatar", "photo", "phone", "mobile", "invoice")
     }
+    public["customer"] = row.data.get("name")
     public["invoice"] = market_finance.display(b, owner)
     if owner:
         public.pop("testCode", None)

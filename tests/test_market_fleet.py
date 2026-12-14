@@ -291,6 +291,8 @@ def test_negotiation(client, accounts, monkeypatch, cancel):
         )
 
     assert status() == "RESERVED"
+    assert client.get(path, headers=headers).json()["booking"]["customer"] == "Guest"
+    assert client.get(api + "inbox").json()[0]["booking"]["customer"] == "Guest"
     assert len(client.post(api + "search", json=query).json()["vehicles"]) == 1
     assert action("TO_PICKUP", True).status_code == 403
     assert action("TO_PICKUP").status_code == 200
