@@ -185,9 +185,10 @@ async def authorize_view(db: AsyncSession, trip_id: str, party):
 async def save_position(db: AsyncSession, trip_id: str, party, data):
     trip_row, _match_row, truck_row, _load_row = await authorize_view(db, trip_id, party)
     truck = truck_row.data
-    assigned_driver = truck.get("driverId")
-    permitted = party.id == assigned_driver if assigned_driver else party.id == truck["transporterId"]
-    require(permitted, "Only the assigned driver may share this vehicle location", 403)
+    from app.services.trip_driver import require_trip_driver
+
+    await db.refresh(trip_row, with_for_update=True)
+    await db.run_sync(require_trip_driver, party, trip_row.data, truck)
     require(trip_row.data["status"] not in ["DELIVERED", "COMPLETED", "CANCELLED"], "Trip is no longer active", 409)
     recorded = data.recordedAt
     require(recorded.tzinfo is not None, "recordedAt must include a timezone", 400)

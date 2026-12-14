@@ -190,7 +190,8 @@ def test_market_ranking():
     assert len(ranked) == 1 and ranked[0]["provider"] == "Budget"
 
 
-def test_negotiation(client, accounts, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, "customer", "driver", 30000, 10000])
+def test_negotiation(client, accounts, monkeypatch, cancel):
     import json
 
     from app.core.config import settings
@@ -200,6 +201,7 @@ def test_negotiation(client, accounts, monkeypatch):
     from .test_workflow import DEST, PLACE
 
     monkeypatch.setattr(settings, "routing_provider", "local")
+    monkeypatch.setattr(settings, "platform_commission_rate", 0.1)
     _, truck, _ = fixtures(accounts)
 
     def seed(db):
@@ -277,6 +279,130 @@ def test_negotiation(client, accounts, monkeypatch):
     assert response.status_code == 200, response.text
     assert sorted(o["state"] for o in response.json()["offers"]) == ["AGREED", "CLOSED"]
     assert client.post(path, json=accept, headers=headers).status_code == 409
+
+    from app.db.models import MODELS
+
+    def status():
+        return db_call(lambda db: db.get(MODELS["trucks"], "TR-market0").data["status"])
+
+    def action(value, guest=False, **kwargs):
+        return client.post(
+            path + "/trip", json=dict(action=value, **kwargs), headers=headers if guest else {}
+        )
+
+    assert status() == "RESERVED"
+    assert len(client.post(api + "search", json=query).json()["vehicles"]) == 1
+    assert action("TO_PICKUP", True).status_code == 403
+    assert action("TO_PICKUP").status_code == 200
+    assert status() == "ON_TRIP"
+    assert action("TO_PICKUP").status_code == 409
+    assert action("GPS", position=query["origin"]).status_code == 200
+    assert client.get(path, headers=headers).json()["booking"]["position"]["lat"] == PLACE["lat"]
+    if cancel in ("customer", "driver"):
+        assert action("CANCELLED", True).status_code == 400
+        assert (
+            action("CANCELLED", cancel == "customer", reason="Schedule changed").status_code == 200
+        )
+        assert status() == "AVAILABLE"
+        assert action("AT_PICKUP").status_code == 409
+        assert not client.get(path, headers=headers).json()["booking"]["invoice"]
+        return
+    monkeypatch.setattr(settings, "market_eft_instructions", "Test bank")
+    monkeypatch.setattr(settings, "platform_commission_rate", 0.22)
+    for step in ("AT_PICKUP", "LOADED", "IN_TRANSIT", "AT_DELIVERY"):
+        assert action(step).status_code == 200
+    assert action("CANCELLED", True).status_code == 409
+    assert "testCode" not in client.get(api + "inbox").json()[0]["booking"]
+    otp = client.get(path, headers=headers).json()["booking"]["testCode"]
+    assert action("DELIVERED", code="000000" if otp != "000000" else "111111").status_code == 400
+    assert status() == "ON_TRIP"
+    assert action("DELIVERED", code=otp).status_code == 200
+    assert status() == "AVAILABLE"
+    assert action("RATE", True, rating=5).status_code == 200
+    assert action("RATE", True, rating=2).status_code == 409
+    assert "position" not in client.get(path, headers=headers).json()["booking"]
+
+    invoice = client.get(path, headers=headers).json()["booking"]["invoice"]
+    assert invoice["status"] == "ISSUED" and invoice["total"] == 30000
+    assert "fee" not in invoice and "events" not in invoice
+    finance = api + "finance"
+    assert client.get(finance).status_code == 403
+    assert client.post(path + "/payment", json={"reference": "ABC123"}).status_code == 403
+
+    def report():
+        return client.post(path + "/payment", headers=headers, json={"reference": "ABC123"})
+
+    assert report().status_code == 200
+    assert report().status_code == 409
+    driver = client.get(api + "inbox").json()[0]["booking"]["invoice"]
+    assert driver["net"] == 27000 and driver["fee"] == 3000 and "reported" not in driver
+    login(client, "admin")
+
+    def ledger():
+        return client.get(finance).json()[0]
+
+    assert ledger()["status"] == "ISSUED"
+
+    def settle(action, amount, version, reference="BANK123"):
+        return client.post(
+            finance + "/" + ref,
+            json=dict(action=action, amount=amount, version=version, reference=reference),
+        )
+
+    assert settle("RELEASE_PAYOUT", 27000, 2).status_code == 409
+    assert settle("REJECT_REPORT", 0, 2).status_code == 200
+    assert report().status_code == 200
+    assert settle("RECORD_PAYMENT", 29900, 4).status_code == 409
+    assert settle("RECORD_PAYMENT", 30000, 4).status_code == 200
+    assert settle("RECORD_PAYMENT", 30000, 4).status_code == 409
+    if cancel:
+        assert (
+            client.post(
+                path + "/case", headers=headers, json=dict(reason="Damaged item")
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(path + "/case", headers=headers, json=dict(reason="Duplicate")).status_code
+            == 409
+        )
+        assert settle("RELEASE_PAYOUT", 27000, 5, "BANK456").status_code == 409
+        cases = api + "cases"
+        case = client.get(cases).json()[0]["case"]
+
+        def decide(amount):
+            return client.post(
+                cases + "/" + ref, json=dict(id=case["id"], note="Damage verified", amount=amount)
+            )
+
+        assert decide(30001).status_code == 409
+        assert decide(cancel).status_code == 200
+        assert decide(cancel).status_code == 409
+        assert settle("RECORD_REFUND", cancel, 5).status_code == 409
+        assert settle("RECORD_REFUND", cancel - 1, 5, "RETURN1").status_code == 409
+        assert settle("RECORD_REFUND", cancel, 5, "RETURN1").status_code == 200
+        assert settle("RECORD_REFUND", cancel, 6, "RETURN2").status_code == 409
+        assert ledger()["net"] == (30000 - cancel) * 9 // 10
+        assert "RETURN1" not in client.get(path, headers=headers).text
+        assert settle("RELEASE_PAYOUT", ledger()["net"], 6, "BANK456").status_code == (
+            200 if cancel < 30000 else 409
+        )
+        return
+    assert settle("HOLD", 0, 5).status_code == 200
+    assert settle("RELEASE_PAYOUT", 27000, 6, "BANK456").status_code == 409
+    assert settle("RELEASE_HOLD", 0, 6).status_code == 200
+    assert settle("RELEASE_PAYOUT", 27000, 7).status_code == 409
+    assert settle("RELEASE_PAYOUT", 27000, 7, "BANK456").status_code == 200
+    assert settle("RELEASE_PAYOUT", 27000, 7, "BANK456").status_code == 409
+    assert ledger()["status"] == "SETTLED"
+    receipt = client.get(path, headers=headers).json()["booking"]["invoice"]
+    assert receipt["paidAt"] and "payoutReference" not in receipt
+
+
+def test_commission_rounding():
+    from app.services.market_finance import split
+
+    assert split(10005, 0.1) == dict(rate=0.1, fee=1001, net=9004)
 
 
 def test_company_market_denied(client, accounts):

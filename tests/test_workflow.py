@@ -396,12 +396,15 @@ def test_offer_revision_and_hash_are_enforced(client, accounts):
 
 
 def test_tracking_is_signed_and_private(client, accounts):
-    setup_match(client, accounts)
+    load, _, _ = fixtures(accounts)
+    login(client, "owner")
+    result(sync(client, loads=[load]))
     token = result(rpc(client, "tracking.link", {"loadId": "LD-test"}))["token"]
     result(rpc(client, "auth.logout", {}, True))
     view = result(rpc(client, "tracking.view", {"token": token}))
     assert "targetRate" not in view["loads"][0]
     assert view["parties"] == []
+    assert view["vehicle"] is None
     assert rpc(client, "tracking.view", {"token": "LD-test"}).status_code == 404
     assert rpc(client, "tracking.view", {"token": token + "bad"}).status_code == 404
 
@@ -472,3 +475,86 @@ def test_concurrent_acceptance_has_one_winner(client, accounts):
     assert all(code in [200, 404, 409] for code in statuses)
     snap = result(rpc(client, "snapshot.load"))
     assert sum(m["status"] == "ACCEPTED" for m in snap["matches"]) == 1
+
+
+def test_public_tracking_identifies_only_confirmed_vehicle(client, accounts):
+    load, truck, match = fixtures(accounts)
+    truck.update(make="Volvo", model="FH12")
+    from app.services.records import put
+
+    login(client, "carrier")
+    result(sync(client, trucks=[truck]))
+
+    def seed(db):
+        put(db, "loads", load, load["ownerId"])
+        put(db, "matches", {**match, "status": "CONFIRMED"}, load["ownerId"])
+        put(
+            db,
+            "trips",
+            dict(
+                id="TP-test",
+                matchId=match["id"],
+                loadId=load["id"],
+                truckId=truck["id"],
+                driverId=truck["driverId"],
+                status="LOADED",
+                progressPct=45,
+                events=[],
+            ),
+            truck["transporterId"],
+        )
+
+    db_call(seed)
+    login(client, "owner")
+    token = result(rpc(client, "tracking.link", {"loadId": load["id"]}))["token"]
+    result(rpc(client, "auth.logout", {}, True))
+    view = result(rpc(client, "tracking.view", {"token": token}))
+    assert view["vehicle"] == dict(
+        companyName="carrier Co",
+        registration="ABC123GP",
+        make="Volvo",
+        model="FH12",
+        bodyType="TAUTLINER",
+    )
+    assert not view["parties"] and not view["trucks"]
+    assert "driverId" not in view["trips"][0]
+    assert "ownerId" not in view["loads"][0]
+    assert accounts["driver"]["id"] not in str(view)
+
+
+def test_owner_cannot_cancel_after_delivery(client, accounts):
+    from app.services.records import put
+
+    load, truck, match = fixtures(accounts)
+    login(client, "carrier")
+    result(sync(client, trucks=[truck]))
+
+    def seed(db):
+        put(db, "loads", {**load, "status": "CONFIRMED"}, load["ownerId"])
+        put(db, "matches", {**match, "status": "CONFIRMED"}, load["ownerId"])
+        put(
+            db,
+            "trips",
+            dict(
+                id="TP-finished",
+                matchId=match["id"],
+                status="DELIVERED",
+                progressPct=100,
+                events=[],
+            ),
+            truck["transporterId"],
+        )
+
+    db_call(seed)
+    login(client, "owner")
+    for target in ({}, {"truckId": truck["id"]}):
+        response = rpc(
+            client,
+            "commands.cancelTrip",
+            {"loadId": load["id"], "reason": "Schedule changed", **target},
+            True,
+        )
+        assert response.status_code == 409, response.text
+    snapshot = result(rpc(client, "snapshot.load"))
+    assert snapshot["loads"][0]["status"] == "CONFIRMED"
+    assert snapshot["trips"][0]["status"] == "DELIVERED"

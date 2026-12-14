@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     quote_per_km_zar: float = 12
     quote_per_tonne_km_zar: float = 0.35
     platform_commission_rate: float = 0.10
+    market_eft_instructions: str = ""
     invoice_due_days: int = 7
     rate_limit: int = 240
     auth_rate_limit: int = 15

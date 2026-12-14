@@ -123,6 +123,11 @@ def issue_code(db, key, email, *, purpose="verification", name=None, expiry_minu
         button_url=reset_url if is_reset else None,
         note=("For your security, no temporary password is included. Only you can create the password for this account." if purpose == "invite" else None),
     )
+    if purpose=="delivery":
+        subject="Your TAMP Market delivery code"
+        message="Give this code to the driver only after receiving your goods. It expires in 10 minutes."
+        text=f"{message} {code}"
+        html=_email_html(eyebrow="TAMP Market",heading="Confirm delivery",message=message,code=code)
     if send_email(email, subject, text, html):
         return {"sent": True, "live": True}
     require(

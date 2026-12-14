@@ -5,8 +5,9 @@ import secrets
 from app.api.deps import is_admin
 from app.core.errors import require
 from app.core.security import now, token_hash
+from app.db.models import Organisation, User
 from app.services.domain import snapshot
-from app.services.records import needed, rows
+from app.services.records import get, needed, rows
 
 
 def link(db, party, load_id):
@@ -51,10 +52,37 @@ def view(db, token):
     trip = next(
         (r.data for r in rows(db, "trips") if match and r.data["matchId"] == match["id"]), None
     )
-    # Deliberately excludes prices, parties, receipts, proofs, driver and contacts.
+    vehicle = None
+    truck = get(db, "trucks", match["truckPostingId"]) if match and trip else None
+    if truck:
+        org = db.get(Organisation, truck.organisation_id) if truck.organisation_id else None
+        carrier = db.get(User, truck.owner_id) if not org and truck.owner_id else None
+        vehicle = {
+            key: truck.data.get(key) for key in ("registration", "make", "model", "bodyType")
+        }
+        vehicle["companyName"] = (
+            org.name if org else carrier.data.get("companyName") if carrier else None
+        )
+
+    # Public links expose only shipment milestones and vehicle identification.
+
     return {
+        "vehicle": vehicle,
         "loads": [
-            {k: v for k, v in load.items() if k not in ["targetRate", "specialRequirements"]}
+            {
+                k: v
+                for k, v in load.items()
+                if k
+                in (
+                    "id",
+                    "origin",
+                    "destination",
+                    "weightKg",
+                    "cargoType",
+                    "deliveryBy",
+                    "distanceKm",
+                )
+            }
         ],
         "matches": [
             {
@@ -68,7 +96,12 @@ def view(db, token):
         else [],
         "trips": [
             {
-                **trip,
+                **{
+                    k: v
+                    for k, v in trip.items()
+                    if k in ("id", "matchId", "status", "progressPct", "etaAt")
+                },
+                "hasLivePosition": bool(trip.get("livePosition")),
                 "events": [
                     {k: v for k, v in e.items() if k in ["status", "at"]} for e in trip["events"]
                 ],

@@ -293,7 +293,19 @@ def cancel_shipment(db, party, load, reason):
     require(load["ownerId"] in organisation_user_ids(db, party), "Only the shipment owner may cancel the whole shipment", 403)
     if load["status"] == "CANCELLED":
         return {"ok": True, "incidentId": None}
-    # Validate before any trip/vehicle changes; delivered shipments stay immutable.
+    # A delivered allocation must never be reclassified by shipment cancellation.
+    shipment_matches = {
+        row.data["id"] for row in rows(db, "matches") if row.data["loadId"] == load["id"]
+    }
+    require(
+        not any(
+            row.data["matchId"] in shipment_matches
+            and row.data["status"] in {"DELIVERED", "COMPLETED"}
+            for row in rows(db, "trips")
+        ),
+        "Delivery already recorded. Only unfinished allocations can be cancelled.",
+        409,
+    )
     require_transition("load", load["status"], "CANCELLED")
     description = reason.strip()
     require(description, "A cancellation reason is required", 400)
@@ -644,6 +656,10 @@ def handle(action, data, db, request, response, party):
         )
         require(trip is not None, "Trip not found", 404)
         require(trip["status"] not in ["DELIVERED", "COMPLETED", "CANCELLED"], "Trip is closed", 409)
+        if party.data["role"] == "TRANSPORTER":
+            from app.services.trip_driver import require_trip_driver
+
+            require_trip_driver(db, party, trip, truck)
         assigned = party.id == truck.get("driverId")
         carrier = (
             party.data.get("role") == "TRANSPORTER"
@@ -792,29 +808,13 @@ def handle(action, data, db, request, response, party):
             notify(db, recipient, load["id"], title)
         return {"ok": True, "incidentId": incident["id"]}
     if action == "advanceTrip":
-        assigned_driver = truck.get("driverId")
+        from app.services.trip_driver import require_trip_driver
         trip = target_trip or next(
             (r.data for r in rows(db, "trips") if r.data["matchId"] == match["id"]),
             None,
         )
         require(trip is not None and trip["status"] in STEPS[:-1], "Trip cannot advance", 409)
-        dispatches = [r.data for r in rows(db, "dispatches") if r.data["tripId"] == trip["id"]]
-        if dispatches:
-            require(
-                assigned_driver is not None
-                and any(
-                    item["driverId"] == assigned_driver and item["status"] == "ACCEPTED"
-                    for item in dispatches
-                ),
-                "The assigned driver must accept this dispatch first",
-                409,
-            )
-        require(
-            party.id == assigned_driver
-            if assigned_driver
-            else party.id == truck["transporterId"] and party.data["role"] == "TRANSPORTER",
-            "Only the assigned driver may advance this trip",
-        )
+        require_trip_driver(db, party, trip, truck)
         # Operational stop state belongs to a trip/allocation. The load's stop
         # definitions are shared commercial terms and must never be mutated by
         # one vehicle in a multi-truck shipment.

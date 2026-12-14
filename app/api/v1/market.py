@@ -11,11 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import require
 from app.core.security import now, token_hash
-from app.db.models import MODELS, User
+from app.db.models import MODELS, MarketRequest, User
 from app.db.session import get_session
 from app.schemas.auth import Input
 from app.schemas.domain import Coordinates, RouteInput
 from app.services import maps, market_matching
+from app.services.market_booking import CLOSED
 from app.services.matching import distance, dt
 
 router = APIRouter()
@@ -50,6 +51,12 @@ def options(db, search, start, end, route_km, requested_at, private=False):
         .where(
             truck.data["market"]["mode"].as_string().in_(["BOTH", "MARKET"]),
             truck.data["status"].as_string() == "AVAILABLE",
+            ~select(MarketRequest.id)
+            .where(
+                MarketRequest.data["booking"]["driver"].as_string() == truck.owner_id,
+                MarketRequest.data["booking"]["stage"].as_string().not_in(CLOSED),
+            )
+            .exists(),
             vehicle.data["verification"].as_string() == "VERIFIED",
             vehicle.data["status"].as_string() == "ACTIVE",
             User.data["verification"].as_string() == "VERIFIED",
