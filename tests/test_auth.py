@@ -81,8 +81,15 @@ def test_owner_operator_registration_creates_and_assigns_single_truck(client):
         assert truck.data["transporterId"] == ident
         assert truck.data["driverId"] == ident
         assert truck.data["status"] == "OFFLINE"
+        return dict(truck.data)
 
-    db_call(verify_database)
+    truck = db_call(verify_database)
+    truck.update(licenceNumber="TEST123", licenceExpiry="2099-01-01", model="FH12")
+    delta = {"upserts": {"trucks": [truck]}, "deleteIds": {}}
+    result(rpc(client, "snapshot.sync", delta, True))
+    assert db_call(lambda db: db.get(MODELS["trucks"], truck["id"]).data["model"]) == "FH12"
+    truck["status"] = "AVAILABLE"
+    assert rpc(client, "snapshot.sync", delta, True).status_code == 403
 
 
 def test_csrf_roles_methods_and_input_validation(client, accounts):

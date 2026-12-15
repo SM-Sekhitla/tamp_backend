@@ -279,7 +279,7 @@ def primary_organisation_id(db, user):
     return membership.organisation_id if membership else None
 
 
-def permission_codes(db, user, organisation_id=None):
+def permission_codes(db, user, organisation_id=None, *, offline_truck_edit=False):
     if user is None:
         return set()
     effective = set(
@@ -316,7 +316,7 @@ def permission_codes(db, user, organisation_id=None):
         return {
             code
             for code in effective
-            if code.endswith(".read") or code == "maps.use"
+            if code.endswith(".read") or code == "maps.use" or (offline_truck_edit and code == "trucks.manage")
         }
     return effective
 
@@ -462,7 +462,15 @@ UNVERIFIED_ALLOWED_MUTATIONS = {
 }
 
 
-def enforce_verification_access(user, procedure_name, mutation):
+def individual_transporter(user):
+    return user.data.get("role") == "TRANSPORTER" and (
+        user.data.get("transporterType") == "Individual"
+        or user.data.get("ownerOperator")
+        or ((user.onboarding or {}).get("driver") or {}).get("workType") == "OWNER"
+    )
+
+
+def enforce_verification_access(user, procedure_name, mutation, *, delta=None, upload_kind=None):
     if (
         mutation
         and user is not None
@@ -488,6 +496,15 @@ def enforce_verification_access(user, procedure_name, mutation):
         or procedure_name in UNVERIFIED_ALLOWED_MUTATIONS
     ):
         return
+    if individual_transporter(user):
+        if procedure_name == "uploads.create" and upload_kind in {"TRUCK_PHOTO", "TRUCK_DOCUMENT"}:
+            return
+        if procedure_name == "snapshot.sync" and delta is not None:
+            # sync checks the persisted owner, vehicle and offline status under lock.
+            changed = {key for key, values in delta.upserts.items() if values}
+            deleted = {key for key, ids in delta.deleteIds.items() if ids}
+            if "trucks" in changed and changed <= {"trucks", "audit"} and deleted <= {"audit"}:
+                return
     require(
         False,
         "Your account is still under review. You can browse the system, but changes are available after verification.",

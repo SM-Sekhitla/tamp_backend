@@ -514,7 +514,7 @@ def _execute_sync(sync_db, name, payload, method, request, response):
         from app.services.rbac import enforce_procedure_permission, enforce_verification_access
 
         if not procedure.public:
-            enforce_verification_access(party, name, procedure.mutation)
+            enforce_verification_access(party, name, procedure.mutation, delta=data if name == "snapshot.sync" else None)
         enforce_procedure_permission(sync_db, party, name)
     module = name.split(".", 1)[0]
     module_logger = logging.getLogger(f"tamp.module.{module}")
@@ -711,7 +711,7 @@ async def upload(
         from app.services.rbac import enforce_verification_access
 
         if kind not in {"AVATAR", "KYC"}:
-            enforce_verification_access(party, "uploads.create", True)
+            enforce_verification_access(party, "uploads.create", True, upload_kind=kind)
         return store(sync_db, party, content, file.filename, kind)
 
     result = await db.run_sync(store_upload)

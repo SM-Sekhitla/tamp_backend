@@ -429,7 +429,22 @@ def sync(db, party, delta):
             elif k == "trucks":
                 from app.services.rbac import require_permission
 
-                require_permission(db, party, "trucks.manage")
+                if party.data["role"] == "TRANSPORTER" and party.data.get("verification") != "VERIFIED":
+                    from app.services.rbac import individual_transporter, permission_codes
+
+                    require(
+                        individual_transporter(party) and old is not None
+                        and "trucks.manage" in permission_codes(db, party, db.info.get("active_organisation_id"), offline_truck_edit=True)
+                        and old["transporterId"] == data["transporterId"] == party.id
+                        and old.get("vehicleId") == data.get("vehicleId")
+                        and old.get("driverId") == data.get("driverId")
+                        and old["status"] == data["status"] == "OFFLINE"
+                        and (data.get("market", old.get("market")) or {}).get("mode", "OFF") == "OFF",
+                        "Only edits to your own offline truck are available during verification.",
+                        403,
+                    )
+                else:
+                    require_permission(db, party, "trucks.manage")
                 if old and "market" in old and "market" not in data:
                     data["market"] = old["market"]
                 transporter = db.get(Party, data["transporterId"])
@@ -509,10 +524,17 @@ def sync(db, party, delta):
                         and driver.id == data["transporterId"]
                         and driver.data["role"] == "TRANSPORTER"
                     )
+                    # A signup truck is already assigned before the owner finishes verification.
+                    editing_own_offline_truck = (
+                        owner_driver and owner_operator and party.id == driver.id
+                        and old is not None and old.get("driverId") == driver.id
+                        and old["status"] == data["status"] == "OFFLINE"
+                        and (data.get("market") or {}).get("mode", "OFF") == "OFF"
+                    )
                     require(
                         driver is not None
                         and (driver.data["role"] == "DRIVER" or owner_driver)
-                        and driver.data["verification"] == "VERIFIED",
+                        and (driver.data["verification"] == "VERIFIED" or editing_own_offline_truck),
                         "Choose a verified driver",
                         400,
                     )

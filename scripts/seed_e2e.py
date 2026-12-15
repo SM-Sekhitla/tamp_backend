@@ -14,6 +14,8 @@ from app.core.security import iso, now
 from app.db.base import Base
 from app.db.session import AsyncSessionLocal, engine
 from app.services.records import put
+from app.services.fleet import sync_vehicle_for_truck
+from app.db.models import Party
 
 PASSWORD = "Testing-password-123"
 ORIGIN = {"label": "Johannesburg Test Depot", "province": "GP", "lat": -26.2041, "lng": 28.0473}
@@ -107,6 +109,7 @@ def seed(db):
         "operationalStatus": None,
     }
     put(db, "loads", load, parties["owner"])
+    sync_vehicle_for_truck(db, db.get(Party, parties["carrier"]), truck)
     put(db, "trucks", truck, parties["carrier"])
     put(db, "matches", match, parties["owner"])
     put(db, "trips", trip, parties["carrier"])
