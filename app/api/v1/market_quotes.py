@@ -6,10 +6,11 @@ from datetime import timedelta
 from io import BytesIO
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
+from fastapi import Response, APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
 from PIL import Image, ImageOps
 from pydantic import EmailStr, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -18,11 +19,12 @@ from app.api.v1.market import MarketSearch, options
 from app.core.config import settings
 from app.core.errors import AppError, require
 from app.core.security import new_id, now, token_hash
-from app.db.models import EmailCode, MarketRequest
+from app.core.security import passwords, verify_password, validate_new_password
+from app.db.models import MarketCustomer, PlatformSetting, EmailCode, MarketRequest
 from app.db.session import get_session
 from app.schemas.auth import Input
 from app.schemas.domain import Coordinates, RouteInput
-from app.services import email, maps, market_booking, market_finance
+from app.services import email, maps, market_booking, market_finance, market_rewards
 from app.services.market_matching import individual_driver
 from app.services.matching import dt
 from app.services.rbac import require_permission
@@ -37,6 +39,7 @@ class Contact(Input):
 
 
 class Proposal(Contact):
+    referral: str | None = Field(default=None, max_length=24)
     name: str = Field(min_length=1, max_length=100)
     mobile: str = Field(default="", max_length=25)
     notes: str = Field(default="", max_length=1000)
@@ -140,6 +143,7 @@ async def eligible(db, search):
 
 @router.post("/requests")
 async def create(
+    response: Response,
     tasks: BackgroundTasks,
     payload: str = Form(),
     photos: list[UploadFile] = File(default=[]),
@@ -173,11 +177,13 @@ async def create(
         raw = await photo.read(5242881)
         require(len(raw) <= 5242880, "Photo exceeds 5 MB", 413)
         images.append(await run_in_threadpool(thumbnail, raw))
-    details = data.model_dump(mode="json", exclude={"code", "email", "listings", "price"})
+    details = data.model_dump(mode="json", exclude={"code", "email", "listings", "price", "referral"})
     details["commission"] = market_finance.rate()
     row = MarketRequest(
         id=ref, email=address, expires=expires, photos=images, data={**details, "offers": offers}
     )
+    customer = await start_session(db, response, address)
+    await market_rewards.attach_referral(db, customer, data.referral)
     db.add(row)
     await db.commit()
     tasks.add_task(send_update, address, ref, "Your Market request was sent")
@@ -237,12 +243,16 @@ async def inbox(request: Request, db: AsyncSession = Depends(get_session)):
 async def participant(db, request, ref, write=False):
     token = request.headers.get("X-Market-Key")
     owner = None
-    if token:
+    if token == "portal":
+        customer = await session_customer(db, request)
+    elif token:
         require(secrets.compare_digest(token, access(ref)), "Invalid private link", 403)
     else:
         owner = await provider(db, request, write)
     row = await db.get(MarketRequest, ref, with_for_update=write)
     require(row and (not owner or owner in row.data["offers"]), "Request unavailable", 404)
+    if token == "portal":
+        require(row.email.lower() == customer.email, "Request unavailable", 404)
     require(market_booking.link_valid(row), "This request link has expired", 410)
     return row, owner
 
@@ -506,3 +516,239 @@ async def decide_case(
     tasks.add_task(send_update, address, ref, title)
     await db.commit()
     return {"ok": True}
+
+
+COOKIE = "tamp_market"
+COOKIE_PATH = "/api/v1/market"
+
+
+async def start_session(db, response, address, verified=True):
+    address = address.lower()
+    await db.execute(insert(MarketCustomer).values(email=address, failures=0, preferences={}).on_conflict_do_nothing())
+    user = await db.get(MarketCustomer, address, with_for_update=True)
+    if not user.preferences.get("referralCode"):
+        user.preferences = {**user.preferences, "referralCode": secrets.token_hex(10).upper()}
+    secret = secrets.token_urlsafe(32)
+    user.session_hash = token_hash(secret)
+    user.expires = now() + timedelta(days=30)
+    user.verified_at = now() if verified else None
+    user.failures = 0
+    user.retry_at = None
+    response.set_cookie(COOKIE, secret, max_age=2592000, path=COOKIE_PATH,
+                        httponly=True, secure=settings.cookie_secure, samesite="lax")
+    return user
+
+
+async def session_customer(db, request, lock=False):
+    query = select(MarketCustomer).where(
+        MarketCustomer.session_hash == token_hash(request.cookies.get(COOKIE, "")),
+        MarketCustomer.expires > now(),
+    )
+    user = await db.scalar(query.with_for_update() if lock else query)
+    require(user, "Sign in to Market", 401)
+    return user
+
+
+class Login(Contact):
+    code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
+    password: str | None = Field(default=None, max_length=128)
+
+
+class Password(Input):
+    password: str = Field(max_length=128)
+
+
+@router.post("/customer/login")
+async def login(data: Login, response: Response, db: AsyncSession = Depends(get_session)):
+    address = data.email.lower()
+    if data.code:
+        address = await db.run_sync(email.consume_code, key(address), data.code)
+    else:
+        user = await db.get(MarketCustomer, address, with_for_update=True)
+        require(not user or not user.retry_at or user.retry_at <= now(), "Try email verification", 429)
+        valid = await run_in_threadpool(verify_password, data.password or "", user.password_hash if user else None)
+        if not valid:
+            if user:
+                user.failures += 1
+                if user.failures >= 5:
+                    user.retry_at = now() + timedelta(minutes=15)
+                await db.commit()
+            raise AppError("Check your credentials or use an email code", 401)
+    await start_session(db, response, address, bool(data.code))
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/customer/password")
+async def password(data: Password, request: Request, db: AsyncSession = Depends(get_session)):
+    user = await session_customer(db, request, True)
+    require(user.verified_at and user.verified_at > now() - timedelta(minutes=15),
+            "Sign in with a fresh email code before setting your password", 403)
+    require(validate_new_password(data.password), "Use 8+ characters with upper and lower case and a number", 400)
+    user.password_hash = await run_in_threadpool(passwords.hash, data.password)
+    user.verified_at = None
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post("/customer/logout")
+async def logout(request: Request, response: Response, db: AsyncSession = Depends(get_session)):
+    user = await session_customer(db, request, True)
+    user.session_hash = None
+    await db.commit()
+    response.delete_cookie(COOKIE, path=COOKIE_PATH)
+    return {"ok": True}
+
+
+@router.get("/customer")
+async def history(request: Request, response: Response, db: AsyncSession = Depends(get_session)):
+    response.headers["Cache-Control"] = "private, no-store"
+    if not request.cookies.get(COOKIE):
+        return None
+    try:
+        user = await session_customer(db, request)
+    except AppError:
+        return None
+    rows = await db.scalars(select(MarketRequest).where(func.lower(MarketRequest.email) == user.email)
+                            .order_by(MarketRequest.expires.desc()))
+    return {"email": user.email, "hasPassword": bool(user.password_hash),
+            "preferences": {k: v for k, v in user.preferences.items() if k in ("drivers", "addresses")},
+            "rows": [{**view(row), "archived": not market_booking.link_valid(row)} for row in rows]}
+
+
+class Chat(Input):
+    thread: str = Field(max_length=64)
+    text: str = Field(min_length=1, max_length=1500)
+
+
+async def chat_scope(db, request, write=False):
+    if request.headers.get("X-Market-Key") == "portal":
+        user = await session_customer(db, request)
+        return "Customer", func.lower(MarketRequest.email) == user.email, None
+    user = await db.run_sync(current_party, request)
+    await db.run_sync(require_permission, user, "messages.send" if write else "messages.read")
+    if user.data["role"] == "ADMIN":
+        return "Admin", True, None
+    require(individual_driver(user.data), "Market access required", 403)
+    return "Driver", MarketRequest.data["offers"][user.id].is_not(None), user.id
+
+
+def thread_key(ref, owner):
+    return token_hash("market-chat:" + ref + ":" + owner)
+
+
+@router.get("/chats")
+async def chats(request: Request, db: AsyncSession = Depends(get_session)):
+    role, scope, driver = await chat_scope(db, request)
+    rows = await db.scalars(select(MarketRequest).where(scope).order_by(MarketRequest.expires.desc()))
+    result = []
+    for row in rows:
+        for owner, offer in row.data["offers"].items():
+            if driver and owner != driver:
+                continue
+            messages = list(row.data.get("chats", {}).get(owner, []))
+            for price in offer["history"]:
+                sender = "Customer" if price["by"] == "CUSTOMER" else "Driver"
+                messages.append(dict(by="TAMP", at=price["at"],
+                                     text=f"{sender} offered R{price['price'] / 100:,.2f}"))
+            booking = row.data.get("booking")
+            if booking and booking["driver"] == owner:
+                for event in booking["events"]:
+                    stage = event["stage"].replace("_", " ").capitalize()
+                    messages.append(dict(by="TAMP", at=event["at"], text=stage))
+            messages.sort(key=lambda message: message["at"])
+            result.append(dict(ref=row.id, thread=thread_key(row.id, owner), role=role,
+                               provider=offer["vehicle"]["provider"], customer=row.data["name"],
+                               route=row.data["pickupLabel"] + " → " + row.data["deliveryLabel"],
+                               messages=messages, closed=not market_booking.link_valid(row)))
+    return result
+
+
+@router.post("/chats/{ref}")
+async def message(ref: str, data: Chat, request: Request, db: AsyncSession = Depends(get_session)):
+    role, scope, driver = await chat_scope(db, request, True)
+    row = await db.scalar(select(MarketRequest).where(scope, MarketRequest.id == ref).with_for_update())
+    require(row and market_booking.link_valid(row), "Conversation unavailable", 404)
+    owner = next((o for o in row.data["offers"] if thread_key(ref, o) == data.thread), None)
+    require(owner and (not driver or driver == owner), "Conversation unavailable", 404)
+    require(data.text.strip(), "Enter a message", 400)
+    threads = dict(row.data.get("chats", {}))
+    threads[owner] = [*threads.get(owner, []), dict(by=role, text=data.text.strip(), at=now().isoformat())]
+    row.data = {**row.data, "chats": threads}
+    if role != "Driver":
+        await db.run_sync(notify, owner, ref, "New Market message")
+    await db.commit()
+    return {"ok": True}
+
+
+class Preference(Input):
+    kind: Literal["driver", "origin", "destination"]
+    ref: str = Field(max_length=80)
+    saved: bool
+
+
+@router.post("/customer/preferences")
+async def save_preference(data: Preference, request: Request, db: AsyncSession = Depends(get_session)):
+    user = await session_customer(db, request, True)
+    row = await db.scalar(select(MarketRequest).where(
+        MarketRequest.id == data.ref, func.lower(MarketRequest.email) == user.email
+    ))
+    require(row, "Booking unavailable", 404)
+    preferences = dict(user.preferences)
+    if data.kind == "driver":
+        booking = row.data.get("booking")
+        require(booking, "Choose a confirmed booking", 400)
+        key = token_hash("market-favourite:" + booking["driver"])
+        value = {"name": booking["name"], "ref": row.id}
+        group = "drivers"
+    else:
+        point = row.data["search"][data.kind]
+        label = row.data["pickupLabel" if data.kind == "origin" else "deliveryLabel"]
+        key = token_hash(f"{label}:{point['lat']}:{point['lng']}")
+        value = {**point, "label": label, "province": ""}
+        group = "addresses"
+    items = dict(preferences.get(group, {}))
+    if data.saved:
+        require(key in items or len(items) < 50, "Remove a saved item first", 409)
+        items[key] = {**value, "ref": row.id, "kind": data.kind}
+    else:
+        items.pop(key, None)
+    user.preferences = {**preferences, group: items}
+    await db.commit()
+    return user.preferences
+
+
+@router.get("/customer/rewards")
+async def rewards(request: Request, response: Response, db: AsyncSession = Depends(get_session)):
+    response.headers["Cache-Control"] = "private, no-store"
+    user = await session_customer(db, request)
+    if not user.preferences.get("referralCode"):
+        await db.refresh(user, with_for_update=True)
+        if not user.preferences.get("referralCode"):
+            user.preferences = {**user.preferences, "referralCode": secrets.token_hex(10).upper()}
+    rows = await db.scalars(select(MarketRequest).where(func.lower(MarketRequest.email) == user.email))
+    result = await market_rewards.summary(db, user, rows)
+    await db.commit()
+    return result
+
+
+@router.get("/rewards/settings")
+async def reward_settings(request: Request, db: AsyncSession = Depends(get_session)):
+    user = await db.run_sync(market_finance.admin, request)
+    await db.run_sync(require_permission, user, "platform.admin")
+    return await market_rewards.rules(db)
+
+
+@router.post("/rewards/settings")
+async def update_reward_settings(data: market_rewards.Rules, request: Request, db: AsyncSession = Depends(get_session)):
+
+    user = await db.run_sync(market_finance.admin, request)
+    await db.run_sync(require_permission, user, "platform.admin")
+    statement = insert(PlatformSetting).values(
+        key=market_rewards.KEY, value=data.model_dump(), updated_by=user.id, updated_at=now()
+    )
+    await db.execute(statement.on_conflict_do_update(index_elements=["key"], set_={
+        "value": statement.excluded.value, "updated_by": user.id, "updated_at": statement.excluded.updated_at
+    }))
+    await db.commit()
+    return data

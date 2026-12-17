@@ -358,3 +358,15 @@ class MarketRequest(Base):
     expires: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     data: Mapped[dict] = mapped_column(Json)
     photos: Mapped[list] = mapped_column(Json, deferred=True)
+
+
+class MarketCustomer(Base):
+    __tablename__ = "market_customers"
+    email: Mapped[str] = mapped_column(String(254), primary_key=True)
+    password_hash: Mapped[str | None] = mapped_column(String(512))
+    session_hash: Mapped[str | None] = mapped_column(String(64), unique=True)
+    expires: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    failures: Mapped[int] = mapped_column(Integer, default=0)
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    preferences: Mapped[dict] = mapped_column(Json, default=dict)

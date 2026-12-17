@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from math import ceil
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Request, Depends, Response
 from pydantic import Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -150,7 +150,7 @@ def options(db, search, start, end, route_km, requested_at, private=False):
 
 @router.post("/api/v1/market/search", tags=["market"])
 async def search_market(
-    data: MarketSearch, response: Response, db: AsyncSession = Depends(get_session)
+    data: MarketSearch, response: Response, request: Request, db: AsyncSession = Depends(get_session)
 ):
     response.headers["Cache-Control"] = "no-store"
     start = requested_at = now()
@@ -159,9 +159,30 @@ async def search_market(
         start = data.pickup
     route = await maps.route(RouteInput(origin=data.origin, destination=data.destination))
     end = start + timedelta(minutes=route["durationMin"])
+    from app.api.v1.market_quotes import COOKIE, session_customer
+    from app.core.errors import AppError
+
+    favourites = {}
+    if request.cookies.get(COOKIE):
+        try:
+            customer = await session_customer(db, request)
+            favourites = customer.preferences.get("drivers", {})
+        except AppError as error:
+            if error.status != 401:
+                raise
+    vehicles = await db.run_sync(options, data, start, end, route["distanceKm"], requested_at,
+                                 private=bool(favourites))
+    for vehicle in vehicles:
+        owner = vehicle.pop("owner", None)
+        vehicle.pop("truck", None)
+        vehicle.pop("registration", None)
+        favourite = favourites.get(token_hash("market-favourite:" + str(owner)))
+        if favourite:
+            vehicle.update(favourite=True, provider=favourite["name"])
+    vehicles.sort(key=lambda vehicle: not vehicle.get("favourite", False))
     return {
         "distanceKm": route["distanceKm"],
         "durationMin": route["durationMin"],
         "estimated": route["provider"] == "estimated",
-        "vehicles": await db.run_sync(options, data, start, end, route["distanceKm"], requested_at),
+        "vehicles": vehicles,
     }
