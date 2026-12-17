@@ -31,6 +31,7 @@ from app.services import market_matching
 from app.api.v1 import market_quotes
 from app.api.v1.market import router as market_router
 from app.api.v1.procedures import REGISTRY, dispatch
+from app.core.version import BACKEND_VERSION
 from app.core.config import settings
 from app.core.errors import AppError, require, validation_message
 from app.db.session import get_session
@@ -307,13 +308,13 @@ async def delete_driver_document(
 
 @router.get("/healthz")
 async def health():
-    return {"status": "ok"}
+    return {"status": "ok", "version": BACKEND_VERSION}
 
 
 @router.get("/api/v1/health")
 async def ready(db: AsyncSession = Depends(get_session)):
     await db.execute(text("SELECT 1"))
-    return {"status": "ok", "database": "postgresql"}
+    return {"status": "ok", "database": "postgresql", "version": BACKEND_VERSION}
 
 
 @router.post("/api/v1/tracking/trips/{trip_id}/positions", tags=["tracking"])
